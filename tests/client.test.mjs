@@ -590,6 +590,7 @@ test('client: the untranslated marker has a label in both dictionaries', () => {
   const core = loadCore(fakeDocument())
   for (const locale of ['zh', 'en']) {
     assert.equal(typeof core.I18N[locale].untranslated, 'string', locale)
+    assert.equal(typeof core.I18N[locale].cached, 'string', locale)
   }
 })
 

@@ -8,7 +8,7 @@
 // detection, error codes, cancellation, timeout) is the frozen contract.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { apply as applyPlugin, Config, inject as pluginInject, name as pluginName, LIMITS } from '../src/index.js'
+import { apply as applyPlugin, Config, inject as pluginInject, name as pluginName, LIMITS, RATE_MAX } from '../src/index.js'
 import { resetProviderHealth } from '../src/free-translate.js'
 
 /** The shared cross-copy volatile write symbol (cosmokit's protocol). */
@@ -750,4 +750,108 @@ test('readConfig clamps an out-of-range timeout instead of overflowing the timer
   assert.equal(out.body.ok, true, JSON.stringify(out.body))
   assert.equal(calls.length, 1)
   assert.equal(out.body.value.text, 'clamped')
+})
+
+// ---------------------------------------------------------------------------
+// Reuse and metering: a repeated selection is answered from the cache, and one
+// page cannot turn the host into an amplifier pointed at the providers.
+// ---------------------------------------------------------------------------
+
+test('translate: an identical repeat is served from the cache', async () => {
+  const { routes } = makeCtx()
+  const result = await withFetch((href) => {
+    if (href.includes('transmart.qq.com')) {
+      return { json: { header: { ret_code: 'succ' }, auto_translation: ['你好，世界'] } }
+    }
+    return null
+  }, async (seen) => {
+    const first = await hit(routes, TRANSLATE, { text: 'Hello world' })
+    const calls = seen.length
+    const second = await hit(routes, TRANSLATE, { text: 'Hello world' })
+    return { first, second, calls, after: seen.length }
+  })
+
+  assert.equal(result.first.body.value.cached, undefined)
+  assert.equal(result.second.body.value.cached, true)
+  assert.equal(result.second.body.value.text, '你好，世界')
+  assert.equal(result.second.body.value.provider, 'tencent')
+  assert.equal(result.after, result.calls, 'the second answer must not touch the network')
+})
+
+test('translate: an explicit retry skips the cache', async () => {
+  // Retry means "ask again", so a cached answer must not swallow it.
+  const { routes } = makeCtx()
+  const result = await withFetch((href) => {
+    if (href.includes('transmart.qq.com')) {
+      return { json: { header: { ret_code: 'succ' }, auto_translation: ['你好'] } }
+    }
+    return null
+  }, async (seen) => {
+    await hit(routes, TRANSLATE, { text: 'Hello world' })
+    const calls = seen.length
+    const retried = await hit(routes, TRANSLATE, { text: 'Hello world', retry: true })
+    return { calls, after: seen.length, retried }
+  })
+
+  assert.equal(result.retried.body.value.cached, undefined)
+  assert.ok(result.after > result.calls, 'the retry reached the provider')
+})
+
+test('translate: changing a setting misses the cache instead of reusing the old answer', async () => {
+  // The cache key carries the settings that produced the answer, so switching
+  // the service must not hand back the previous service's translation.
+  const config = Config({ engine: 'api', apiProvider: 'tencent' })
+  const { routes } = makeCtx(undefined, config)
+  await withFetch((href) => {
+    if (href.includes('transmart.qq.com')) return { json: { header: { ret_code: 'succ' }, auto_translation: ['腾讯'] } }
+    if (href.includes('bing.com/translator')) return { text: BING_PORTAL }
+    if (href.includes('ttranslatev3')) return { json: [{ translations: [{ text: '必应' }] }] }
+    return null
+  }, async () => {
+    const first = await hit(routes, TRANSLATE, { text: 'Hello world' })
+    assert.equal(first.body.value.provider, 'tencent')
+    config.apiProvider[VOLATILE_WRITE]('bing')
+    const second = await hit(routes, TRANSLATE, { text: 'Hello world' })
+    assert.equal(second.body.value.provider, 'bing')
+    assert.equal(second.body.value.cached, undefined)
+  })
+})
+
+test('translate: one client is metered, and the budget does not touch another', async () => {
+  const { routes } = makeCtx(undefined, Config({ engine: 'model' }))
+  const mine = 'client-' + 'r'.repeat(8)
+  let limitedAt = null
+  for (let i = 0; i <= RATE_MAX; i++) {
+    const out = await hit(routes, TRANSLATE, { text: 'text ' + i, clientId: mine })
+    if (out.body.ok === false) {
+      assert.equal(out.body.error.code, 'rate-limited')
+      limitedAt = i
+      break
+    }
+  }
+  assert.equal(limitedAt, RATE_MAX, 'the request after the budget is the one refused')
+  const other = await hit(routes, TRANSLATE, { text: 'other', clientId: 'client-' + 's'.repeat(8) })
+  assert.equal(other.body.ok, true, 'a different client still has its own budget')
+})
+
+test('translate: the retry button forces a benched chain, but no more often than the floor', async () => {
+  const { routes } = makeCtx(undefined, Config({ engine: 'api' }))
+  const clientId = 'client-' + 't'.repeat(8)
+  await withFetch(() => ({ status: 503, text: 'down' }), async (seen) => {
+    const first = await hit(routes, TRANSLATE, { text: 'Hello world', clientId })
+    assert.equal(first.body.error.code, 'api-failed')
+    const afterFirst = seen.length
+
+    // The first explicit retry is allowed through every cooldown.
+    const forced = await hit(routes, TRANSLATE, { text: 'Hello world', clientId, retry: true })
+    assert.equal(forced.body.error.code, 'api-failed')
+    const afterForced = seen.length
+    assert.ok(afterForced > afterFirst, 'the first retry reaches the network')
+
+    // A second one inside the floor is absorbed: every provider is still
+    // benched, so it fails without a single request.
+    const floored = await hit(routes, TRANSLATE, { text: 'Hello world', clientId, retry: true })
+    assert.equal(floored.body.error.code, 'api-failed')
+    assert.equal(seen.length, afterForced, 'the floor absorbs the immediate second retry')
+  })
 })

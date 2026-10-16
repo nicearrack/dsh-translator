@@ -42,7 +42,7 @@ let react = require('react')
 const I18N = {
   zh: {
     tooltip: '划词翻译', translating: '翻译中…', truncated: '（译文可能被截断）',
-    untranslated: '未翻译（原文返回）',
+    untranslated: '未翻译（原文返回）', cached: '已缓存',
     retry: '重试', pin: '固定', unpin: '取消固定', close: '关闭',
     copied: '已复制', copiedSource: '已复制原文',
     engine: '翻译引擎', engineApi: '免费 API（推荐）', engineModel: '大模型',
@@ -66,13 +66,14 @@ const I18N = {
     errorApiFailed: '免费翻译接口暂时不可用，请稍后重试，或把引擎切换为「大模型」',
     errorFailed: '翻译失败',
     errorApiBenched: '所有翻译服务都在冷却中（上次失败后暂不重试）——点「重试」可立即强制再试',
+    errorRateLimited: '请求过于频繁，请稍后再试',
     errorCancelled: '翻译已取消',
     reasonBenched: '冷却中', reasonUnsupported: '不支持该语言', reasonTooLong: '文本过长',
     reasonEcho: '返回了原文', reasonFailed: '请求失败',
   },
   en: {
     tooltip: 'Word-selection translation', translating: 'Translating…', truncated: '(may be truncated)',
-    untranslated: 'not translated (source returned)',
+    untranslated: 'not translated (source returned)', cached: 'cached',
     retry: 'Retry', pin: 'Pin', unpin: 'Unpin', close: 'Close',
     copied: 'Copied', copiedSource: 'Copied source',
     engine: 'Engine', engineApi: 'Free API (recommended)', engineModel: 'Model',
@@ -96,6 +97,7 @@ const I18N = {
     errorApiFailed: 'The free translation endpoints are unavailable — try again later, or switch the engine to Model',
     errorFailed: 'Translation failed',
     errorApiBenched: 'Every translation service is cooling down after an earlier failure — press Retry to force an immediate attempt',
+    errorRateLimited: 'Too many requests — try again in a moment',
     errorCancelled: 'Translation cancelled',
     reasonBenched: 'cooling down', reasonUnsupported: 'target unsupported', reasonTooLong: 'text too long',
     reasonEcho: 'echoed the source', reasonFailed: 'request failed',
@@ -111,6 +113,7 @@ const ERROR_KEY = {
   'model-error': 'errorModelFailed',
   'api-failed': 'errorApiFailed',
   'translate-failed': 'errorFailed',
+  'rate-limited': 'errorRateLimited',
   // A cancelled run is terminal, not invisible: the Host may retire a run for
   // reasons this card did not ask for (the other half of a superseded pair),
   // and "loading forever with no way to retry" is worse than saying so.
@@ -1023,7 +1026,7 @@ function TranslatorRoot(props) {
       if (unmounted || id !== requestSeq) return
       const v = value && typeof value === 'object' ? value : {}
       if (typeof v.text === 'string') {
-        setCard(prev => prev ? { ...prev, status: 'done', result: { target: v.target, text: v.text, engine: v.engine, provider: v.provider, truncated: v.truncated === true, untranslated: v.untranslated === true, model: v.model, reasoningEffort: v.reasoningEffort, tokens: v.tokens } } : prev)
+        setCard(prev => prev ? { ...prev, status: 'done', result: { target: v.target, text: v.text, engine: v.engine, provider: v.provider, truncated: v.truncated === true, untranslated: v.untranslated === true, cached: v.cached === true, model: v.model, reasoningEffort: v.reasoningEffort, tokens: v.tokens } } : prev)
       } else {
         setCard(prev => prev ? { ...prev, status: 'error', error: errorText() } : prev)
       }
@@ -1099,6 +1102,9 @@ function TranslatorRoot(props) {
     }
     if (card.result && card.result.truncated) {
       footChildren.push(react.createElement('span', { key: 'trunc' }, t('truncated')))
+    }
+    if (card.result && card.result.cached) {
+      footChildren.push(react.createElement('span', { key: 'cached', 'data-dsh-translator-cached': '' }, t('cached')))
     }
     if (card.result && card.result.untranslated) {
       // Every provider echoed the input, so the body holds the source text —

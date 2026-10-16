@@ -46,6 +46,11 @@
  *
  * Both share the direction detection, the 2000-character cap, the single-flight
  * run slot and the seq-matched cancellation.
+ *
+ * A finished translation is cached for a few minutes under everything that
+ * decided it, and every caller is metered per client bucket, so re-selecting a
+ * passage costs nothing and a runaway page cannot use the host as an amplifier
+ * against the providers.
  */
 import z from '@deepseek-ai/schemastery'
 import { isVolatile } from '@deepseek-ai/cosmokit'
@@ -80,6 +85,43 @@ const API_PROVIDERS = ['auto', ...PROVIDERS]
  * bound here because these calls run before any translation exists.
  */
 const METADATA_TIMEOUT_MS = 8000
+
+/**
+ * How long a finished translation stays reusable, and how many are kept.
+ *
+ * Keyed by everything that determined the answer (engine, direction, text and
+ * the settings that feed it), so a settings edit simply misses. Selecting the
+ * same passage twice — or opening the card again on the same word — costs one
+ * provider call instead of two, and an explicit retry deliberately skips the
+ * read.
+ */
+export const CACHE_TTL_MS = 10 * 60 * 1000
+export const CACHE_MAX_ENTRIES = 200
+
+/**
+ * Per-client request budget: {@link RATE_MAX} requests per
+ * {@link RATE_WINDOW_MS}.
+ *
+ * The `/api` channel is already authenticated, so this is not a security
+ * boundary — it is what stops a runaway loop in one page from turning this
+ * host into an amplifier pointed at four third-party endpoints. Cache hits are
+ * charged as well: the budget bounds requests, not work.
+ */
+export const RATE_WINDOW_MS = 60 * 1000
+export const RATE_MAX = 60
+
+/** How often one client may force a retry past every provider cooldown. */
+export const RETRY_FLOOR_MS = 3000
+
+/** Client buckets kept before idle ones are dropped. */
+const RATE_MAX_BUCKETS = 100
+
+/**
+ * Longest text one request may carry, in UTF-16 code units. Anything longer is
+ * truncated, and the truncation is reported to the card so the reader is never
+ * shown half a sentence as if it were the whole translation.
+ */
+export const MAX_TEXT_CHARS = 2000
 
 /**
  * Numeric limits every layer agrees on.
@@ -247,6 +289,87 @@ export function apply(ctx, config) {
     } catch (err) {
       return fallback
     }
+  }
+
+  /** Finished translations, keyed by everything that determined the answer. */
+  const cache = new Map()
+  /** Rate-limit and retry-floor state per client bucket. */
+  const clientState = new Map()
+
+  /** One cache key from the parts that decide one answer. */
+  function cacheKey(parts) {
+    return JSON.stringify(parts)
+  }
+
+  /**
+   * The cached answer for a request, or null.
+   *
+   * Re-inserting a hit moves it to the end of the Map's iteration order, which
+   * makes the oldest key the least recently used one to evict.
+   */
+  function cacheGet(key) {
+    const hit = cache.get(key)
+    if (hit === undefined) return null
+    if (hit.expires <= Date.now()) {
+      cache.delete(key)
+      return null
+    }
+    cache.delete(key)
+    cache.set(key, hit)
+    return hit.value
+  }
+
+  function cacheSet(key, value) {
+    cache.set(key, { value, expires: Date.now() + CACHE_TTL_MS })
+    while (cache.size > CACHE_MAX_ENTRIES) {
+      cache.delete(cache.keys().next().value)
+    }
+  }
+
+  /** The bucket a caller is metered under; a legacy payload has no id. */
+  function clientBucket(clientId) {
+    const key = clientId || 'anonymous'
+    let state = clientState.get(key)
+    if (state === undefined) {
+      state = { hits: [], forcedAt: 0 }
+      clientState.set(key, state)
+    }
+    return state
+  }
+
+  /** Drop buckets that are neither inside the window nor holding a retry floor. */
+  function pruneClientState(now) {
+    for (const [key, state] of clientState) {
+      const lastHit = state.hits.length > 0 ? state.hits[state.hits.length - 1] : 0
+      const idle = now - Math.max(lastHit, state.forcedAt) >= RATE_WINDOW_MS
+      if (idle) clientState.delete(key)
+    }
+  }
+
+  /** Charge one request to a caller and say whether it is over budget. */
+  function rateLimited(clientId) {
+    const now = Date.now()
+    const state = clientBucket(clientId)
+    state.hits = state.hits.filter(at => now - at < RATE_WINDOW_MS)
+    if (state.hits.length >= RATE_MAX) return true
+    state.hits.push(now)
+    if (clientState.size > RATE_MAX_BUCKETS) pruneClientState(now)
+    return false
+  }
+
+  /**
+   * Whether a caller may bypass every provider cooldown right now.
+   *
+   * An explicit retry is how a reader reaches a chain that is merely benched,
+   * so it stays available — but at most once per floor, or the button itself
+   * becomes the amplifier.
+   */
+  function forceAllowed(clientId) {
+    const now = Date.now()
+    const state = clientBucket(clientId)
+    if (now - state.forcedAt < RETRY_FLOOR_MS) return false
+    state.forcedAt = now
+    return true
   }
 
   function resolveTarget(text, c) {
@@ -427,10 +550,16 @@ export function apply(ctx, config) {
 
   async function handleTranslate(payload) {
     const raw = payload && typeof payload.text === 'string' ? payload.text : ''
-    const text = raw.trim().slice(0, 2000)
+    const text = raw.trim().slice(0, MAX_TEXT_CHARS)
     if (!text) return { ok: false, error: { code: 'empty', message: 'nothing to translate' } }
     const clientId = runToken(payload && payload.clientId)
     const requested = runToken(payload && payload.runId)
+    const retry = payload.retry === true
+    // Metering comes first: an over-budget caller must not retire its own
+    // in-flight run, and must not reach a provider at all.
+    if (rateLimited(clientId)) {
+      return { ok: false, error: { code: 'rate-limited', message: 'too many requests (' + RATE_MAX + ' per ' + Math.round(RATE_WINDOW_MS / 1000) + 's)' } }
+    }
     // Re-using a token supersedes the earlier run under it.
     if (requested) cancelRun(runs.get(requested))
     // One live run per client: a browser that starts a second translation is
@@ -460,6 +589,9 @@ export function apply(ctx, config) {
       // Engine `api`: the keyless public chain, no model lookup at all — it
       // must work on a harness with no LLM provider configured.
       if (c.engine === 'api') {
+        const key = cacheKey(['api', target, text, c.apiProvider])
+        const cached = retry ? null : cacheGet(key)
+        if (cached) return { ok: true, value: { ...cached, runId, cached: true } }
         try {
           const result = await translateFree(text, target, {
             provider: c.apiProvider,
@@ -467,23 +599,25 @@ export function apply(ctx, config) {
             signal: controller.signal,
             // An explicit user retry ignores every provider cooldown: a chain
             // that is merely benched after a transient blip must stay reachable
-            // by hand instead of failing instantly without a single request.
-            force: payload.retry === true,
+            // by hand instead of failing instantly without a single request —
+            // but no more often than the retry floor allows.
+            force: retry && forceAllowed(clientId),
           })
           if (run.cancelled) return cancelled()
-          return {
-            ok: true,
-            value: {
-              target,
-              text: result.text,
-              engine: 'api',
-              provider: result.provider,
-              // Every provider echoed the input: the card says so rather than
-              // presenting the source as a translation.
-              untranslated: result.untranslated === true,
-              runId,
-            },
+          const value = {
+            target,
+            text: result.text,
+            engine: 'api',
+            provider: result.provider,
+            // Every provider echoed the input: the card says so rather than
+            // presenting the source as a translation.
+            untranslated: result.untranslated === true,
           }
+          // An all-echo answer says something about the moment (a benched
+          // provider, a direction nobody serves), not about the text, so only a
+          // real answer is worth keeping.
+          if (!value.untranslated) cacheSet(key, value)
+          return { ok: true, value: { ...value, runId } }
         } catch (err) {
           if (run.cancelled) return cancelled()
           if (timedOut) throw timeoutError(c.timeoutMs)
@@ -500,9 +634,14 @@ export function apply(ctx, config) {
       }
       if (run.cancelled) return cancelled()
       if (timedOut) throw timeoutError(c.timeoutMs)
+      const key = cacheKey(['model', target, text, picked.provider, picked.model, c.reasoningEffort, c.maxTokens, c.temperature])
+      const cached = retry ? null : cacheGet(key)
+      if (cached) return { ok: true, value: { ...cached, runId, cached: true } }
       const result = await translateWithModel(picked.provider, picked.model, text, target, c, run, controller, () => timedOut)
       if (result.cancelled) return cancelled()
-      return { ok: true, value: { target, text: result.text, engine: 'model', truncated: result.truncated === true, model: picked.model, reasoningEffort: c.reasoningEffort, tokens: result.tokens, runId } }
+      const value = { target, text: result.text, engine: 'model', truncated: result.truncated === true, model: picked.model, reasoningEffort: c.reasoningEffort, tokens: result.tokens }
+      cacheSet(key, value)
+      return { ok: true, value: { ...value, runId } }
     } catch (err) {
       // Error codes are the locale-independent contract; the browser card
       // renders them through its own zh/en dictionary.
