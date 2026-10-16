@@ -19,7 +19,7 @@ import { Config, LIMITS } from '../src/index.js'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const source = readFileSync(join(root, 'client/core.js'), 'utf8')
 
-const EXPORTS = '{ apply, inject, settingsOps, PACKAGE_NAME, SETTINGS_NS, TranslatorSettings, SettingsForm, SettingsSummary, TranslatorRoot, I18N, ERROR_KEY, REASON_KEY, CONFIG_PATHS, CONFIG_BOUNDS, API_PROVIDER_IDS, failureDetail, cancelPayload, normalizeAbort, redactDiagnostic, outOfBounds, runToken, CLIENT_ID, needsPrivacyNotice, privacyAcknowledged, acknowledgePrivacy, PRIVACY_KEY }'
+const EXPORTS = '{ apply, inject, settingsOps, PACKAGE_NAME, SETTINGS_NS, TranslatorSettings, SettingsForm, SettingsSummary, TranslatorRoot, I18N, ERROR_KEY, REASON_KEY, CONFIG_PATHS, CONFIG_BOUNDS, API_PROVIDER_IDS, failureDetail, cancelPayload, normalizeAbort, redactDiagnostic, outOfBounds, runToken, CLIENT_ID, needsPrivacyNotice, privacyAcknowledged, acknowledgePrivacy, PRIVACY_KEY, isInsideRoot, selectionAnchorRect }'
 
 /** The section the Host resolves for this entry: schema defaults with no override. */
 const SAMPLE_VALUE = {
@@ -686,4 +686,74 @@ test('client: the number fields declare the bounds they are checked against', ()
   assert.ok(bounds.has(`${core.CONFIG_BOUNDS.maxTokens.min}-${core.CONFIG_BOUNDS.maxTokens.max}`), [...bounds].join(' '))
   assert.ok(bounds.has(`${core.CONFIG_BOUNDS.temperature.min}-${core.CONFIG_BOUNDS.temperature.max}`), [...bounds].join(' '))
   for (const el of numbers) assert.equal(typeof el.props.onChange, 'function')
+})
+
+
+// ---------------------------------------------------------------------------
+// Selection geometry and self-recognition.
+// ---------------------------------------------------------------------------
+
+test('client: a wrapped selection anchors at its end, not at the union box', () => {
+  // The union rect of a selection spanning lines is the whole block, which put
+  // the button on the widest line's right edge, over unrelated content.
+  const caret = { top: 120, bottom: 138, left: 60, right: 60, width: 0, height: 18 }
+  const union = { top: 40, bottom: 138, left: 10, right: 400, width: 390, height: 98 }
+  const doc = fakeDocument()
+  doc.createRange = () => ({ setStart() {}, collapse() {}, getBoundingClientRect: () => caret })
+  const core = loadCore(doc)
+  const rect = core.selectionAnchorRect({ endContainer: {}, endOffset: 3, getBoundingClientRect: () => union })
+  assert.equal(rect.top, 120)
+  assert.equal(rect.left, 60)
+  assert.equal(rect.right, 68, 'widened so the button stays clickable')
+})
+
+test('client: a selection with no measurable caret falls back to the union box', () => {
+  // No `createRange` at all, which is also what a hostile DOM looks like.
+  const core = loadCore(fakeDocument())
+  const union = { top: 40, bottom: 138, left: 10, right: 400, width: 390, height: 98 }
+  const rect = core.selectionAnchorRect({ endContainer: {}, endOffset: 1, getBoundingClientRect: () => union })
+  assert.equal(rect, union)
+})
+
+test('client: the overlay recognises itself through a shadow root', () => {
+  const core = loadCore(fakeDocument())
+  const rootHost = { nodeType: 1, hasAttribute: (name) => name === 'data-dsh-translator-root', parentNode: null }
+  const shadow = { nodeType: 11, host: rootHost }
+  const deep = { nodeType: 1, hasAttribute: () => false, parentNode: shadow }
+  assert.equal(core.isInsideRoot(deep), true)
+  // And a stray node in the page is still outside.
+  assert.equal(core.isInsideRoot({ nodeType: 1, hasAttribute: () => false, parentNode: null }), false)
+})
+
+// ---------------------------------------------------------------------------
+// Two forms, one section.
+// ---------------------------------------------------------------------------
+
+test('client: a save writes only the fields this editor touched', () => {
+  // Two tabs on the settings page: one saves a change, the other still holds
+  // the old value for that field. Writing every differing path would revert it.
+  const core = loadCore(fakeDocument())
+  const base = {
+    engine: 'model', apiProvider: 'auto', primaryLanguage: 'zh-Hans',
+    customModel: { provider: '', model: '' }, reasoningEffort: 'low',
+    timeoutMs: 30000, maxTokens: 1024, temperature: 0.3,
+  }
+  const committed = JSON.parse(JSON.stringify(base))
+  committed.maxTokens = 2048            // the other tab's save
+  const stale = JSON.parse(JSON.stringify(base))  // this tab's draft: still 1024
+  stale.temperature = 1                 // …and the reader changed this here
+
+  const touched = new Set(['temperature'])
+  assert.deepEqual(core.settingsOps(stale, committed, base, {}, touched), [
+    { op: 'set', path: ['temperature'], value: 1 },
+  ])
+  // The pre-existing call shape writes every difference, which is the bug.
+  assert.ok(core.settingsOps(stale, committed, base, {}).some(op => op.path.join('.') === 'maxTokens'))
+})
+
+test('client: an untouched out-of-range field does not block this save', () => {
+  const core = loadCore(fakeDocument())
+  const base = JSON.parse(JSON.stringify(SAMPLE_VALUE))
+  assert.deepEqual(core.outOfBounds({ ...base, maxTokens: 999999, temperature: 1 }, new Set(['temperature'])), [])
+  assert.deepEqual(core.outOfBounds({ ...base, maxTokens: 999999 }, new Set(['maxTokens'])), ['maxTokens'])
 })

@@ -654,6 +654,33 @@ test('translate: two clients translate at once without cancelling each other', a
   assert.equal(calls.length, 2, 'both streams reached the provider')
 })
 
+test('translate: a run the client asks to keep survives the next translation', async () => {
+  // The pin promise, enforced where it can actually be broken: the Host's own
+  // one-live-run-per-client rule used to abort a pinned card's run the moment
+  // the reader translated something else.
+  const { routes } = makeCtx(slowLlm('pinned', 200), Config({ engine: 'model' }))
+  const clientId = CLIENT('k')
+  const pinned = start(routes, TRANSLATE, { text: 'pinned', runId: RUN('k'), clientId })
+  await sleep(30)
+  const next = await hit(routes, TRANSLATE, { text: 'next', runId: RUN('l'), clientId, keep: [RUN('k')] })
+  const pinnedOut = await pinned
+  assert.equal(next.body.ok, true)
+  assert.equal(pinnedOut.body.ok, true, 'the kept run was not superseded')
+  assert.equal(pinnedOut.body.value.text, 'pinned')
+})
+
+test('translate: an unlisted run is superseded even when keep is present', async () => {
+  // `keep` names runs, it does not disable the rule.
+  const { routes } = makeCtx(slowLlm('first', 200), Config({ engine: 'model' }))
+  const clientId = CLIENT('m')
+  const first = start(routes, TRANSLATE, { text: 'first', runId: RUN('m'), clientId })
+  await sleep(30)
+  const second = await hit(routes, TRANSLATE, { text: 'second', runId: RUN('n'), clientId, keep: ['short'] })
+  const firstOut = await first
+  assert.equal(second.body.ok, true)
+  assert.equal(firstOut.body.error.code, 'cancelled', 'a malformed keep entry keeps nothing')
+})
+
 test('translate: a client supersedes only its own earlier run', async () => {
   const { routes } = makeCtx(slowLlm(), Config({ engine: 'model' }))
   const mine1 = start(routes, TRANSLATE, { text: 'one', runId: RUN('g'), clientId: CLIENT('g') })

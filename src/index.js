@@ -222,7 +222,12 @@ export function apply(ctx, config) {
   // Injected services are ready before apply runs; only optional ones use
   // ctx.get()/ctx.inject().
   const llm = ctx.llm
-  const defaultModel = ctx.get('agentDefaultModel')
+  /**
+   * Resolved per call rather than captured at apply time: a profile can mount
+   * the service that answers this after this plugin, and a captured
+   * `undefined` would silently fall back to the first provider forever.
+   */
+  const defaultModel = () => ctx.get('agentDefaultModel')
   let seq = 0
   /** Counter behind the *legacy* cancel protocol only (a caller that sent no runId). */
   let legacySeq = 0
@@ -402,7 +407,8 @@ export function apply(ctx, config) {
       return { provider: c.customModel.provider, model: c.customModel.model }
     }
     try {
-      const sel = defaultModel && defaultModel.currentSelection()
+      const model = defaultModel()
+      const sel = model && model.currentSelection()
       if (sel && sel.provider && sel.model) {
         return { provider: sel.provider, model: sel.model }
       }
@@ -563,12 +569,15 @@ export function apply(ctx, config) {
     // Re-using a token supersedes the earlier run under it.
     if (requested) cancelRun(runs.get(requested))
     // One live run per client: a browser that starts a second translation is
-    // abandoning its first, so retire it. Runs without a client id (a legacy
-    // caller, or a payload that omitted it) are never touched here — that is
-    // what used to let one tab kill another tab's translation.
+    // abandoning its first, so retire it — except the runs it asked to keep.
+    // A pinned card is exactly that promise, and it must survive the next
+    // translation the reader starts. Runs without a client id (a legacy caller,
+    // or a payload that omitted it) are never touched here, which is what used
+    // to let one tab kill another tab's translation.
+    const keep = new Set(Array.isArray(payload.keep) ? payload.keep.filter(id => runToken(id) !== null) : [])
     if (clientId) {
       for (const [id, other] of runs) {
-        if (id !== requested && other.clientId === clientId) cancelRun(other)
+        if (id !== requested && other.clientId === clientId && !keep.has(id)) cancelRun(other)
       }
     }
     const runId = requested || ('legacy-' + (++legacySeq))
@@ -689,7 +698,8 @@ export function apply(ctx, config) {
 
   async function handleDefaultModel() {
     try {
-      const sel = defaultModel && defaultModel.currentSelection()
+      const model = defaultModel()
+      const sel = model && model.currentSelection()
       if (sel && sel.provider && sel.model) return { ok: true, value: { provider: sel.provider, model: sel.model } }
     } catch (err) {
       console.error('[translator] currentSelection failed:', err)

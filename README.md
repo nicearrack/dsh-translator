@@ -31,11 +31,11 @@ Select text → click the floating **translate** button → the translation card
 
 ## Features
 
-- Select text anywhere; the button follows the selection and adapts to light/dark
+- Select text anywhere; the button follows the selection and adapts to light/dark. A touch or pen selection raises it too, and a selection that wraps lines anchors the button at the point it ended rather than at the whole block
 - Direction is automatic: text in your **primary language** becomes English, anything else becomes your primary language. Primary language: 简体中文 / 繁體中文 / 日本語 / 한국어 / Русский
 - Settings sit on the plugin's own page. Picking the **Free API** engine shows just the primary language, the service and the timeout; picking **Model** swaps in the model controls. Changes apply to the next translation, with no restart
 - The card's footer names what answered — the endpoint for Free API, the model for Model — and marks a reused answer
-- Copy, drag and pin; one card at a time
+- Copy, drag and pin. One card at a time — but a card you pin stays where you put it, still finishing if it was mid-translation, while you translate something else
 - Asking for the same passage again is answered from a short-lived cache, so it costs one request, not two. **Retry** deliberately ignores the cache and asks again
 - A translation that came back unchanged is labelled as untranslated instead of being passed off as a translation
 
