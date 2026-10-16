@@ -68,6 +68,15 @@ function makeFakeLlm() {
 
 /** Drive one exact Fetch route with a JSON body. */
 async function hit(routes, path, payload) {
+  const response = await start(routes, path, payload)
+  return { status: response.status, headers: response.headers, body: response.body }
+}
+
+/**
+ * Kick off one route call without awaiting it, so it can be cancelled while it
+ * is still in flight. `hit` is the awaiting form of the same thing.
+ */
+function start(routes, path, payload) {
   const route = routes.get(path)
   assert.ok(route !== undefined, 'route ' + path + ' is registered')
   const request = new Request('http://127.0.0.1:3080' + path, {
@@ -75,9 +84,26 @@ async function hit(routes, path, payload) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   })
-  const response = await route.fetch(request)
-  return { status: response.status, headers: response.headers, body: await response.json() }
+  return route.fetch(request).then(async response => ({
+    status: response.status,
+    headers: response.headers,
+    body: await response.json(),
+  }))
 }
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+/** A model engine whose stream answers slowly, so a cancel has a target. */
+function slowLlm(reply = 'a', delay = 300) {
+  const llm = makeFakeLlm()
+  llm.stream = () => (async function* () {
+    yield { type: 'text-delta', index: 0, text: reply }
+    await sleep(delay)
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  return llm
+}
+
 
 const TRANSLATE = '/api/translator/translate'
 
@@ -493,4 +519,156 @@ test('translate: a hanging chain still settles on the api timeout', async () => 
     globalThis.fetch = original
     resetProviderHealth()
   }
+})
+
+// ---------------------------------------------------------------------------
+// Run identity. The browser names each run; the Host cancels by that token and
+// keeps one live run per client, never one per process.
+//
+// These cases exist because the counter-matched protocol they replace only
+// worked while a single tab ran and nobody ever reloaded: after a page reload
+// the two counters drifted forever, so cancel became a silent no-op.
+// ---------------------------------------------------------------------------
+
+const RUN = (letter) => 'run-' + letter.repeat(12)
+const CLIENT = (letter) => 'client-' + letter.repeat(8)
+
+test('translate: the response names the run the caller minted', async () => {
+  const { routes } = makeCtx(undefined, Config({ engine: 'model' }))
+  const out = await hit(routes, TRANSLATE, { text: 'hello', runId: RUN('a'), clientId: CLIENT('a') })
+  assert.equal(out.body.ok, true)
+  assert.equal(out.body.value.runId, RUN('a'))
+})
+
+test('translate-cancel: a run token cancels its run without any counter agreement', async () => {
+  // The pairing that used to break: this is the *second* request of the
+  // process, so an old-style cancel would have had to guess a counter value.
+  const { routes } = makeCtx(slowLlm(), Config({ engine: 'model' }))
+  await hit(routes, TRANSLATE, { text: 'first' })
+  const pending = start(routes, TRANSLATE, { text: 'second', runId: RUN('b'), clientId: CLIENT('b') })
+  await sleep(50)
+  const cancelOut = await hit(routes, '/api/translator/translate-cancel', { runId: RUN('b'), clientId: CLIENT('b') })
+  assert.equal(cancelOut.body.ok, true)
+  assert.equal(cancelOut.body.value, null)
+  const out = await pending
+  assert.equal(out.body.ok, false)
+  assert.equal(out.body.error.code, 'cancelled')
+})
+
+test('translate-cancel: a run token that names nothing is a harmless no-op', async () => {
+  const { routes } = makeCtx(slowLlm(), Config({ engine: 'model' }))
+  const pending = start(routes, TRANSLATE, { text: 'hello', runId: RUN('c'), clientId: CLIENT('c') })
+  await sleep(50)
+  const cancelOut = await hit(routes, '/api/translator/translate-cancel', { runId: 'run-' + 'z'.repeat(12), clientId: CLIENT('c') })
+  assert.equal(cancelOut.body.ok, true)
+  const out = await pending
+  assert.equal(out.body.ok, true, 'the untouched run still finishes')
+})
+
+test('translate-cancel: another client cannot cancel a run it does not own', async () => {
+  const { routes } = makeCtx(slowLlm(), Config({ engine: 'model' }))
+  const pending = start(routes, TRANSLATE, { text: 'hello', runId: RUN('d'), clientId: CLIENT('d') })
+  await sleep(50)
+  // The token is known (it is not a secret), but the owner is not this caller.
+  await hit(routes, '/api/translator/translate-cancel', { runId: RUN('d'), clientId: CLIENT('x') })
+  const out = await pending
+  assert.equal(out.body.ok, true, 'the owner keeps its result')
+})
+
+test('translate: two clients translate at once without cancelling each other', async () => {
+  // The single-flight bug: one process-wide slot meant the second tab aborted
+  // the first one's stream and answered it `cancelled`.
+  const { routes, calls } = makeCtx(slowLlm(), Config({ engine: 'model' }))
+  const first = start(routes, TRANSLATE, { text: 'first', runId: RUN('e'), clientId: CLIENT('e') })
+  await sleep(30)
+  const second = start(routes, TRANSLATE, { text: 'second', runId: RUN('f'), clientId: CLIENT('f') })
+  const [a, b] = await Promise.all([first, second])
+  assert.equal(a.body.ok, true, JSON.stringify(a.body))
+  assert.equal(b.body.ok, true, JSON.stringify(b.body))
+  assert.equal(calls.length, 2, 'both streams reached the provider')
+})
+
+test('translate: a client supersedes only its own earlier run', async () => {
+  const { routes } = makeCtx(slowLlm(), Config({ engine: 'model' }))
+  const mine1 = start(routes, TRANSLATE, { text: 'one', runId: RUN('g'), clientId: CLIENT('g') })
+  await sleep(30)
+  const theirs = start(routes, TRANSLATE, { text: 'theirs', runId: RUN('h'), clientId: CLIENT('h') })
+  await sleep(10)
+  const mine2 = start(routes, TRANSLATE, { text: 'two', runId: RUN('i'), clientId: CLIENT('g') })
+  const [a, b, c] = await Promise.all([mine1, theirs, mine2])
+  assert.equal(a.body.error.code, 'cancelled', 'the same client\'s earlier run is retired')
+  assert.equal(b.body.ok, true, 'the other client is untouched')
+  assert.equal(c.body.ok, true)
+})
+
+test('translate: a reloaded page cancels its own new run, not the previous page count', async () => {
+  // What a freshly loaded page looks like: same browser, new client id, run
+  // tokens that have nothing to do with any earlier request.
+  const { routes } = makeCtx(slowLlm(), Config({ engine: 'model' }))
+  await hit(routes, TRANSLATE, { text: 'before reload' })
+  await hit(routes, TRANSLATE, { text: 'after reload' })
+  const pending = start(routes, TRANSLATE, { text: 'current', runId: RUN('j'), clientId: CLIENT('j') })
+  await sleep(50)
+  const cancelOut = await hit(routes, '/api/translator/translate-cancel', { runId: RUN('j'), clientId: CLIENT('j') })
+  assert.equal(cancelOut.body.ok, true)
+  const out = await pending
+  assert.equal(out.body.error.code, 'cancelled')
+})
+
+test('translate: a legacy payload with no run token still cancels by counter', async () => {
+  // A browser still running the previously shipped bundle: no token, the old
+  // seq-matched contract, and it must keep working across the upgrade.
+  const { routes } = makeCtx(slowLlm(), Config({ engine: 'model' }))
+  const pending = start(routes, TRANSLATE, { text: 'legacy' })
+  await sleep(50)
+  const cancelOut = await hit(routes, '/api/translator/translate-cancel', { seq: 1 })
+  assert.equal(cancelOut.body.ok, true)
+  const out = await pending
+  assert.equal(out.body.error.code, 'cancelled')
+})
+
+test('translate: a hanging model lookup still settles on the configured deadline', async () => {
+  // The provider/model lookup runs before any stream, so it has to ride the
+  // same clock: otherwise a provider whose model list never answers leaves the
+  // request — and the card — spinning forever.
+  const llm = makeFakeLlm()
+  llm.listModels = () => new Promise(() => {})
+  const { routes } = makeCtx(llm, Config({ engine: 'model', timeoutMs: 1000 }))
+  const started = Date.now()
+  const out = await hit(routes, TRANSLATE, { text: 'hello' })
+  assert.equal(out.body.ok, false)
+  assert.equal(out.body.error.code, 'timeout')
+  assert.ok(Date.now() - started < 5000, 'the lookup must not outlive the deadline')
+})
+
+test('translate: the reasoning-effort retry does not inherit the first attempt', async () => {
+  // A provider that emits a delta and only then rejects the reasoning effort:
+  // the retry must start from an empty accumulator, or the card shows
+  // "A" + "B" as one translation.
+  const llm = makeFakeLlm()
+  let attempt = 0
+  llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'low' }] } })
+  llm.stream = () => (async function* () {
+    attempt += 1
+    if (attempt === 1) {
+      yield { type: 'text-delta', index: 0, text: 'A' }
+      throw new Error('reasoning effort "low" is not supported by this model')
+    }
+    yield { type: 'text-delta', index: 0, text: 'B' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  const { routes } = makeCtx(llm, Config({ engine: 'model' }))
+  const out = await hit(routes, TRANSLATE, { text: 'hello' })
+  assert.equal(out.body.ok, true)
+  assert.equal(out.body.value.text, 'B')
+  assert.equal(attempt, 2, 'the retry actually happened')
+})
+
+test('translate: a malformed run token falls back to the legacy path', async () => {
+  const { routes } = makeCtx(undefined, Config({ engine: 'model' }))
+  const out = await hit(routes, TRANSLATE, { text: 'hello', runId: 'short', clientId: 'c' })
+  assert.equal(out.body.ok, true)
+  // The Host mints the id itself on this path, so it can still be cancelled
+  // the old way by a caller that never learned a token.
+  assert.match(out.body.value.runId, /^legacy-\d+$/)
 })

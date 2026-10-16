@@ -6,10 +6,19 @@
  * Client half reaches this half over the **authenticated** `/api` channel,
  * one exact Connection Fetch route per operation:
  *
- *   POST /api/translator/translate         { text, retry? }
- *   POST /api/translator/translate-cancel  { seq }
+ *   POST /api/translator/translate         { text, runId, clientId, retry? }
+ *   POST /api/translator/translate-cancel  { runId, clientId }  (legacy: { seq })
  *   POST /api/translator/list-models       {}
  *   POST /api/translator/default-model     {}
+ *
+ * A run is identified by the opaque `runId` the caller mints, not by a counter
+ * this half keeps: the browser owns the card, so it must be able to name the
+ * run it wants cancelled without having seen a response yet. Cancellation is
+ * matched on that token alone, and `clientId` is checked when both sides carry
+ * one, so one browser can never cancel another's run. A caller also supersedes
+ * only *its own* earlier runs — never another client's. A payload without
+ * `runId` is served the old counter-matched behaviour for a browser still
+ * running the previous bundle.
  *
  * The routes are registered with `ctx.connection.fetch.register`, so the
  * carrier's Host/Origin fence and browser authentication apply before the
@@ -63,6 +72,14 @@ const ENGINES = ['api', 'model']
 
 /** `auto` plus every keyless provider, i.e. what `apiProvider` accepts. */
 const API_PROVIDERS = ['auto', ...PROVIDERS]
+
+/**
+ * Ceiling for the settings-page metadata lookups (`list-models`,
+ * `default-model`). A provider that never answers must cost the form a few
+ * seconds, not the whole session — the translation deadline is not a suitable
+ * bound here because these calls run before any translation exists.
+ */
+const METADATA_TIMEOUT_MS = 8000
 
 /**
  * Plugin configuration (schemastery schema, Cordis Standard Schema).
@@ -145,13 +162,72 @@ export function apply(ctx, config) {
   const llm = ctx.llm
   const defaultModel = ctx.get('agentDefaultModel')
   let seq = 0
-  let runSeq = 0
-  let inflight = null
+  /** Counter behind the *legacy* cancel protocol only (a caller that sent no runId). */
+  let legacySeq = 0
+  /**
+   * Every live run, keyed by its opaque token. A Map rather than one slot: two
+   * browser tabs (or two users of a remote instance) must be able to translate
+   * at the same time, and one of them cancelling must never touch the other.
+   */
+  const runs = new Map()
 
-  // Fiber teardown aborts any in-flight provider stream.
+  // Fiber teardown aborts every in-flight provider stream, not just the newest.
   ctx.effect(() => () => {
-    if (inflight && inflight.abort) inflight.abort()
-  }, 'dsh-translator: abort in-flight translation')
+    for (const run of runs.values()) cancelRun(run)
+    runs.clear()
+  }, 'dsh-translator: abort in-flight translations')
+
+  /** An opaque caller-minted token, or null when it is absent or malformed. */
+  function runToken(value) {
+    return typeof value === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(value) ? value : null
+  }
+
+  /** Retire one run: flag it cancelled and tear down whatever it is awaiting. */
+  function cancelRun(run) {
+    if (!run || run.cancelled) return
+    run.cancelled = true
+    if (run.abort) run.abort()
+  }
+
+  /** The `timeout` code both engines report, so the card renders one phrase. */
+  function timeoutError(ms) {
+    const e = new Error('translation timed out (' + ms + ' ms)')
+    e.code = 'timeout'
+    e.detail = ms
+    return e
+  }
+
+  /** A minimal AbortError, so race/lookup failures are recognisable. */
+  function abortError() {
+    const e = new Error('aborted')
+    e.name = 'AbortError'
+    return e
+  }
+
+  /**
+   * Await `promise`, but reject as soon as `signal` aborts.
+   *
+   * Used to put the *whole* model path — including the provider/model lookup
+   * that precedes any streaming — under the one deadline the caller configured;
+   * without it a provider whose model list never answers hangs the request
+   * forever. `Promise.race` subscribes to the loser too, so a late rejection
+   * from the abandoned promise is observed rather than surfacing unhandled.
+   */
+  function raceAbort(promise, signal) {
+    if (signal.aborted) return Promise.reject(abortError())
+    return Promise.race([promise, new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(abortError()), { once: true })
+    })])
+  }
+
+  /** Await `promise` with its own short deadline, falling back instead of throwing. */
+  async function withDeadline(promise, ms, fallback) {
+    try {
+      return await raceAbort(promise, AbortSignal.timeout(Math.max(1, ms)))
+    } catch (err) {
+      return fallback
+    }
+  }
 
   function resolveTarget(text, c) {
     const hasZh = /[\u4e00-\u9fff\u3400-\u4dbf]/.test(text)
@@ -205,26 +281,28 @@ export function apply(ctx, config) {
     return { provider: providers[0].id, model: models[0].id }
   }
 
-  async function translateWithModel(provider, model, text, target, c, run) {
+  /**
+   * Stream one translation through the harness LLM.
+   *
+   * The `controller` and its deadline are owned by the caller so that the
+   * provider/model lookup that precedes the stream sits under the same clock;
+   * `isTimedOut()` exposes that deadline's flag without a second timer.
+   */
+  async function translateWithModel(provider, model, text, target, c, run, controller, isTimedOut) {
     const system = systemPrompt(target)
     let out = ''
-    let timedOut = false
     let failure = null
     let truncated = false
     let tokens = null
     let eff = c.reasoningEffort
-    // Real cancellation: the signal rides into llm.stream (GenerateOptions
-    // carries it), so an abort tears down the provider request instead of
-    // merely breaking out of the read loop.
-    const controller = new AbortController()
-    run.signal = controller.signal
-    run.abort = () => controller.abort()
-    const disposeTimeout = ctx.timeout(() => {
-      timedOut = true
-      controller.abort()
-    }, c.timeoutMs)
     const isAbort = (err) => (err && (err.name === 'AbortError' || /abort/i.test(String((err && err.message) || err))))
     const consume = async (effort) => {
+      // Each attempt starts from zero: the reasoning-effort retry below must
+      // not append to, or inherit usage from, an attempt that already failed.
+      out = ''
+      failure = null
+      truncated = false
+      tokens = null
       const stream = llm.stream({
         provider,
         model,
@@ -238,7 +316,7 @@ export function apply(ctx, config) {
       try {
         for await (const chunk of stream) {
           if (run.cancelled) break
-          if (timedOut) break
+          if (isTimedOut()) break
           if (chunk.type === 'text-delta') {
             out += chunk.text
           } else if (chunk.type === 'usage' && chunk.usage) {
@@ -259,40 +337,32 @@ export function apply(ctx, config) {
       } catch (err) {
         // The provider rejected because we aborted (cancel or timeout): the
         // post-loop flags above decide the outcome, nothing to rethrow here.
-        if (run.cancelled || timedOut || isAbort(err)) return null
+        if (run.cancelled || isTimedOut() || isAbort(err)) return null
         throw err
       }
       return null
     }
+    // Only pass a reasoning effort the model actually supports; otherwise
+    // omit it so the model uses its own default. The lookup itself rides the
+    // caller's signal so a stalled provider cannot hold the request open.
     try {
-      // Only pass a reasoning effort the model actually supports; otherwise
-      // omit it so the model uses its own default.
-      try {
-        const info = await llm.resolveModelInfo(provider, model)
-        const efforts = info && info.reasoning && info.reasoning.efforts
-        if (!efforts || !efforts.some(e => e.id === eff)) eff = undefined
-      } catch (err) { /* keep eff; the stream may still reject below */ }
-      try {
-        await consume(eff)
-      } catch (err) {
-        const message = String((err && err.message) || err)
-        if (eff !== undefined && !isAbort(err) && !run.cancelled && !timedOut && /reasoning effort/i.test(message)) {
-          eff = undefined
-          await consume(undefined)
-        } else {
-          throw err
-        }
+      const info = await llm.resolveModelInfo(provider, model, controller.signal)
+      const efforts = info && info.reasoning && info.reasoning.efforts
+      if (!efforts || !efforts.some(e => e.id === eff)) eff = undefined
+    } catch (err) { /* keep eff; the stream may still reject below */ }
+    try {
+      await consume(eff)
+    } catch (err) {
+      const message = String((err && err.message) || err)
+      if (eff !== undefined && !isAbort(err) && !run.cancelled && !isTimedOut() && /reasoning effort/i.test(message)) {
+        eff = undefined
+        await consume(undefined)
+      } else {
+        throw err
       }
-    } finally {
-      disposeTimeout()
-      if (inflight === run) inflight = null
     }
     if (run.cancelled) return { cancelled: true }
-    if (timedOut) {
-      const e = new Error('translation timed out (' + c.timeoutMs + ' ms)')
-      e.code = 'timeout'; e.detail = c.timeoutMs
-      throw e
-    }
+    if (isTimedOut()) throw timeoutError(c.timeoutMs)
     if (failure) {
       const e = new Error('model call failed: ' + failure)
       e.code = 'model-error'; e.detail = failure
@@ -321,7 +391,9 @@ export function apply(ctx, config) {
       const providers = (llm.listProviders && llm.listProviders()) || []
       for (const p of providers) {
         let models = []
-        try { models = (await llm.listModels(p.id)) || [] } catch (err) { console.error('[translator] listModels failed:', p.id, err) }
+        // Settings-page metadata: a provider that never answers must not hold
+        // the form open, so each lookup gets its own short deadline.
+        try { models = (await withDeadline(llm.listModels(p.id), METADATA_TIMEOUT_MS, [])) || [] } catch (err) { console.error('[translator] listModels failed:', p.id, err) }
         const pLabel = p.name || p.id
         for (const m of models) {
           out.push({ provider: p.id, model: m.id, label: pLabel + ' / ' + (m.name || m.id) })
@@ -337,24 +409,37 @@ export function apply(ctx, config) {
     const raw = payload && typeof payload.text === 'string' ? payload.text : ''
     const text = raw.trim().slice(0, 2000)
     if (!text) return { ok: false, error: { code: 'empty', message: 'nothing to translate' } }
-    if (inflight) { inflight.cancelled = true; if (inflight.abort) inflight.abort() }
-    const run = { cancelled: false }
-    inflight = run
-    runSeq += 1
+    const clientId = runToken(payload && payload.clientId)
+    const requested = runToken(payload && payload.runId)
+    // Re-using a token supersedes the earlier run under it.
+    if (requested) cancelRun(runs.get(requested))
+    // One live run per client: a browser that starts a second translation is
+    // abandoning its first, so retire it. Runs without a client id (a legacy
+    // caller, or a payload that omitted it) are never touched here — that is
+    // what used to let one tab kill another tab's translation.
+    if (clientId) {
+      for (const [id, other] of runs) {
+        if (id !== requested && other.clientId === clientId) cancelRun(other)
+      }
+    }
+    const runId = requested || ('legacy-' + (++legacySeq))
+    const run = { runId, clientId, cancelled: false }
+    runs.set(runId, run)
     const c = readConfig(config)
     const target = resolveTarget(text, c)
+    // One deadline for whichever engine answers, armed before any lookup: a
+    // provider whose model list stalls is capped by the same clock as a slow
+    // stream, and a cancel tears down both through `run.abort`.
+    const controller = new AbortController()
+    let timedOut = false
+    run.signal = controller.signal
+    run.abort = () => controller.abort()
+    const disposeTimeout = ctx.timeout(() => { timedOut = true; controller.abort() }, c.timeoutMs)
+    const cancelled = () => ({ ok: false, error: { code: 'cancelled', message: 'cancelled', runId } })
     try {
       // Engine `api`: the keyless public chain, no model lookup at all — it
       // must work on a harness with no LLM provider configured.
       if (c.engine === 'api') {
-        const controller = new AbortController()
-        let timedOut = false
-        run.signal = controller.signal
-        run.abort = () => controller.abort()
-        // The chain applies its own per-provider slices; this is the overall
-        // cap that turns a hung endpoint into the same `timeout` code the
-        // model engine reports.
-        const disposeTimeout = ctx.timeout(() => { timedOut = true; controller.abort() }, c.timeoutMs)
         try {
           const result = await translateFree(text, target, {
             provider: c.apiProvider,
@@ -365,41 +450,61 @@ export function apply(ctx, config) {
             // by hand instead of failing instantly without a single request.
             force: payload.retry === true,
           })
-          if (run.cancelled) return { ok: false, error: { code: 'cancelled', message: 'cancelled' } }
-          return { ok: true, value: { target, text: result.text, engine: 'api', provider: result.provider } }
+          if (run.cancelled) return cancelled()
+          return { ok: true, value: { target, text: result.text, engine: 'api', provider: result.provider, runId } }
         } catch (err) {
-          if (run.cancelled) return { ok: false, error: { code: 'cancelled', message: 'cancelled' } }
-          if (timedOut) {
-            const e = new Error('translation timed out (' + c.timeoutMs + ' ms)')
-            e.code = 'timeout'; e.detail = c.timeoutMs
-            throw e
-          }
+          if (run.cancelled) return cancelled()
+          if (timedOut) throw timeoutError(c.timeoutMs)
           throw err
-        } finally {
-          disposeTimeout()
         }
       }
-      const picked = await pickModel(c)
-      if (run.cancelled) return { ok: false, error: { code: 'cancelled', message: 'cancelled' } }
-      const result = await translateWithModel(picked.provider, picked.model, text, target, c, run)
-      if (result.cancelled) return { ok: false, error: { code: 'cancelled', message: 'cancelled' } }
-      return { ok: true, value: { target, text: result.text, engine: 'model', truncated: result.truncated === true, model: picked.model, reasoningEffort: c.reasoningEffort, tokens: result.tokens } }
+      let picked
+      try {
+        picked = await raceAbort(pickModel(c), controller.signal)
+      } catch (err) {
+        if (run.cancelled) return cancelled()
+        if (timedOut) throw timeoutError(c.timeoutMs)
+        throw err
+      }
+      if (run.cancelled) return cancelled()
+      if (timedOut) throw timeoutError(c.timeoutMs)
+      const result = await translateWithModel(picked.provider, picked.model, text, target, c, run, controller, () => timedOut)
+      if (result.cancelled) return cancelled()
+      return { ok: true, value: { target, text: result.text, engine: 'model', truncated: result.truncated === true, model: picked.model, reasoningEffort: c.reasoningEffort, tokens: result.tokens, runId } }
     } catch (err) {
       // Error codes are the locale-independent contract; the browser card
       // renders them through its own zh/en dictionary.
       const code = err && typeof err.code === 'string' ? err.code : 'translate-failed'
       const message = err instanceof Error ? err.message : String(err)
       const detail = err && typeof err.detail !== 'undefined' ? err.detail : undefined
-      return { ok: false, error: { code, message, ...(detail !== undefined ? { detail } : {}) } }
+      return { ok: false, error: { code, message, runId, ...(detail !== undefined ? { detail } : {}) } }
     } finally {
-      if (inflight === run) inflight = null
+      disposeTimeout()
+      if (runs.get(runId) === run) runs.delete(runId)
     }
   }
 
+  /**
+   * Cancel one run by the token its owner minted.
+   *
+   * The token is the whole identity: a client only ever cancels the run it
+   * named, and a run that carries a client id is only cancelled by that same
+   * client. A payload with no token is a browser still running the previous
+   * bundle, and keeps the old counter-matched behaviour.
+   */
   function handleCancel(payload) {
-    if (payload && typeof payload.seq === 'number' && payload.seq === runSeq && inflight) {
-      inflight.cancelled = true
-      if (inflight.abort) inflight.abort()
+    const runId = runToken(payload && payload.runId)
+    if (runId) {
+      const run = runs.get(runId)
+      const owner = payload && typeof payload.clientId === 'string' ? payload.clientId : null
+      if (run && run.clientId && run.clientId !== owner) return { ok: true, value: null }
+      cancelRun(run)
+      return { ok: true, value: null }
+    }
+    if (payload && typeof payload.seq === 'number' && payload.seq === legacySeq) {
+      for (const [id, run] of runs) {
+        if (id.startsWith('legacy-')) { cancelRun(run); break }
+      }
     }
     return { ok: true, value: null }
   }
@@ -417,7 +522,7 @@ export function apply(ctx, config) {
     }
     const providers = llm.listProviders()
     if (providers && providers.length > 0) {
-      const models = await llm.listModels(providers[0].id).catch(() => [])
+      const models = await withDeadline(llm.listModels(providers[0].id), METADATA_TIMEOUT_MS, [])
       if (models && models.length > 0) return { ok: true, value: { provider: providers[0].id, model: models[0].id } }
     }
     return { ok: true, value: null }

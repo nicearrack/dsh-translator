@@ -19,7 +19,7 @@ import { Config } from '../src/index.js'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const source = readFileSync(join(root, 'client/core.js'), 'utf8')
 
-const EXPORTS = '{ apply, inject, settingsOps, PACKAGE_NAME, SETTINGS_NS, TranslatorSettings, SettingsForm, SettingsSummary, TranslatorRoot, I18N, CONFIG_PATHS, API_PROVIDER_IDS, failureDetail }'
+const EXPORTS = '{ apply, inject, settingsOps, PACKAGE_NAME, SETTINGS_NS, TranslatorSettings, SettingsForm, SettingsSummary, TranslatorRoot, I18N, ERROR_KEY, CONFIG_PATHS, API_PROVIDER_IDS, failureDetail, cancelPayload, normalizeAbort, runToken, CLIENT_ID }'
 
 /** The section the Host resolves for this entry: schema defaults with no override. */
 const SAMPLE_VALUE = {
@@ -485,4 +485,51 @@ test('client: a failed chain is explained through the dictionary, not the provid
   assert.equal(core.failureDetail(t, undefined), null)
   assert.equal(core.failureDetail(t, 'provider exploded'), null)
   assert.equal(core.failureDetail(t, []), null)
+})
+
+// ---------------------------------------------------------------------------
+// Run identity: the card names the run it started, so a cancel does not have to
+// rely on a counter this page and the Host agree about.
+// ---------------------------------------------------------------------------
+
+test('client: a cancel names the run token, and only falls back to the old counter', () => {
+  const core = loadCore(fakeDocument())
+  const runId = 'run-' + 'a'.repeat(12)
+  assert.deepEqual(core.cancelPayload({ runId, reqId: 7 }), { runId, clientId: core.CLIENT_ID })
+  // A card without a token is a payload shape this half no longer produces,
+  // but the fallback keeps the old protocol reachable.
+  assert.deepEqual(core.cancelPayload({ reqId: 4 }), { seq: 4 })
+  assert.deepEqual(core.cancelPayload(null), { seq: 0 })
+})
+
+test('client: every token this half mints is one the Host will accept', () => {
+  // The Host ignores a malformed token and serves the legacy path instead, so
+  // a token outside this shape would silently lose cancellation.
+  const core = loadCore(fakeDocument())
+  const shape = /^[A-Za-z0-9_-]{8,64}$/
+  for (let i = 0; i < 20; i++) {
+    const token = core.runToken()
+    assert.equal(shape.test(token), true, `minted token: ${token}`)
+    assert.ok(token.length <= 64, token)
+  }
+  assert.equal(shape.test(core.CLIENT_ID), true, core.CLIENT_ID)
+})
+
+test('client: an aborted fetch is reported as the cancelled code', () => {
+  const core = loadCore(fakeDocument())
+  const abort = Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })
+  assert.equal(core.normalizeAbort(abort).code, 'cancelled')
+  // Anything that is not an abort must survive untouched.
+  const failure = new Error('boom')
+  assert.equal(core.normalizeAbort(failure), failure)
+})
+
+test('client: cancellation renders through the dictionary instead of spinning', () => {
+  // Before this, `cancelled` had no entry and the handler returned early, so a
+  // Host-retired run left the card on "translating…" with no Retry.
+  const core = loadCore(fakeDocument())
+  assert.equal(core.ERROR_KEY['cancelled'], 'errorCancelled')
+  for (const locale of ['zh', 'en']) {
+    assert.equal(typeof core.I18N[locale][core.ERROR_KEY['cancelled']], 'string')
+  }
 })
