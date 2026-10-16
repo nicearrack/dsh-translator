@@ -208,6 +208,31 @@ function requireText(value) {
   return text
 }
 
+/** The named HTML entities a provider is known to escape its output with. */
+const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' }
+
+/**
+ * Decode the HTML entities one provider escapes its output with.
+ *
+ * MyMemory answers with `&quot;`, `&#39;` and friends inside the translated
+ * text, and rendering those raw put `&quot;` on the card. Only the standard
+ * named set and numeric forms are decoded, and only for the provider measured
+ * to escape: a literal `&amp;` in a Bing answer is part of the text, not an
+ * escape, and decoding it there would corrupt a URL.
+ */
+function decodeEntities(text) {
+  return text.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, body) => {
+    const lower = body.toLowerCase()
+    if (lower.startsWith('#')) {
+      const code = lower.startsWith('#x')
+        ? Number.parseInt(lower.slice(2), 16)
+        : Number.parseInt(lower.slice(1), 10)
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match
+    }
+    return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, lower) ? NAMED_ENTITIES[lower] : match
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Tencent interactive translation (腾讯交互翻译) — one keyless POST, and the
 // only provider measured correct in every supported direction. The client_key
@@ -354,7 +379,7 @@ async function mymemory(text, target, timeoutMs, signal) {
   if (status !== 200 || (body && body.quotaFinished === true) || MYMEMORY_ERROR_RE.test(String(raw))) {
     throw new Error('mymemory: ' + (String(raw) || ('status ' + status)).slice(0, 120))
   }
-  return requireText(raw)
+  return requireText(decodeEntities(raw))
 }
 
 /** provider id → the call that performs one translation. */

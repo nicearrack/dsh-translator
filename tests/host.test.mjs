@@ -8,7 +8,7 @@
 // detection, error codes, cancellation, timeout) is the frozen contract.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { apply as applyPlugin, Config, inject as pluginInject, name as pluginName, LIMITS, RATE_MAX } from '../src/index.js'
+import { apply as applyPlugin, Config, inject as pluginInject, name as pluginName, LIMITS, RATE_MAX, MAX_TEXT_CHARS } from '../src/index.js'
 import { resetProviderHealth } from '../src/free-translate.js'
 
 /** The shared cross-copy volatile write symbol (cosmokit's protocol). */
@@ -854,4 +854,51 @@ test('translate: the retry button forces a benched chain, but no more often than
     assert.equal(floored.body.error.code, 'api-failed')
     assert.equal(seen.length, afterForced, 'the floor absorbs the immediate second retry')
   })
+})
+
+// ---------------------------------------------------------------------------
+// What the free engine hands back on the way out.
+// ---------------------------------------------------------------------------
+
+test('translate: a truncated free-API request says so, and sends exactly the cap', async () => {
+  const { routes } = makeCtx()
+  let sent = null
+  const out = await withFetch((href, init) => {
+    if (href.includes('transmart.qq.com')) {
+      sent = JSON.parse(init.body).source.text_list[0]
+      return { json: { header: { ret_code: 'succ' }, auto_translation: ['你好'] } }
+    }
+    return null
+  }, () => hit(routes, TRANSLATE, { text: 'x'.repeat(MAX_TEXT_CHARS + 500) }))
+
+  assert.equal(out.body.ok, true)
+  assert.equal(out.body.value.truncated, true)
+  assert.equal(sent.length, MAX_TEXT_CHARS)
+})
+
+test('translate: a request inside the cap is not flagged as truncated', async () => {
+  const { routes } = makeCtx()
+  const out = await withFetch((href) => {
+    if (href.includes('transmart.qq.com')) {
+      return { json: { header: { ret_code: 'succ' }, auto_translation: ['你好'] } }
+    }
+    return null
+  }, () => hit(routes, TRANSLATE, { text: 'Hello world' }))
+  assert.equal(out.body.ok, true)
+  assert.equal(out.body.value.truncated, false)
+})
+
+test('translate: MyMemory entities are decoded before the card sees them', async () => {
+  // MyMemory escapes its output; `&quot;` on the card is a bug, not a quote.
+  const { routes } = makeCtx()
+  const out = await withFetch((href) => {
+    if (href.includes('mymemory')) {
+      return { json: { responseStatus: 200, responseData: { translatedText: '&quot;你好&quot; &#39;世界&#39; &amp; more' } } }
+    }
+    return { status: 503, text: 'down' }
+  }, () => hit(routes, TRANSLATE, { text: 'Hello world' }))
+
+  assert.equal(out.body.ok, true)
+  assert.equal(out.body.value.provider, 'mymemory')
+  assert.equal(out.body.value.text, '"你好" \'世界\' & more')
 })
