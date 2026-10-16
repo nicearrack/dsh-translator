@@ -14,12 +14,12 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Config } from '../src/index.js'
+import { Config, LIMITS } from '../src/index.js'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const source = readFileSync(join(root, 'client/core.js'), 'utf8')
 
-const EXPORTS = '{ apply, inject, settingsOps, PACKAGE_NAME, SETTINGS_NS, TranslatorSettings, SettingsForm, SettingsSummary, TranslatorRoot, I18N, ERROR_KEY, CONFIG_PATHS, API_PROVIDER_IDS, failureDetail, cancelPayload, normalizeAbort, runToken, CLIENT_ID }'
+const EXPORTS = '{ apply, inject, settingsOps, PACKAGE_NAME, SETTINGS_NS, TranslatorSettings, SettingsForm, SettingsSummary, TranslatorRoot, I18N, ERROR_KEY, REASON_KEY, CONFIG_PATHS, CONFIG_BOUNDS, API_PROVIDER_IDS, failureDetail, cancelPayload, normalizeAbort, redactDiagnostic, outOfBounds, runToken, CLIENT_ID }'
 
 /** The section the Host resolves for this entry: schema defaults with no override. */
 const SAMPLE_VALUE = {
@@ -532,4 +532,96 @@ test('client: cancellation renders through the dictionary instead of spinning', 
   for (const locale of ['zh', 'en']) {
     assert.equal(typeof core.I18N[locale][core.ERROR_KEY['cancelled']], 'string')
   }
+})
+
+// ---------------------------------------------------------------------------
+// Failure reporting and numeric bounds.
+// ---------------------------------------------------------------------------
+
+test('client: every error code maps to a phrase, and no phrase is unreachable', () => {
+  // The two halves agree on codes by convention, not by import, so the map is
+  // the contract: a code with no entry used to print the Host's raw English.
+  const core = loadCore(fakeDocument())
+  for (const [code, key] of Object.entries(core.ERROR_KEY)) {
+    for (const locale of ['zh', 'en']) {
+      assert.equal(typeof core.I18N[locale][key], 'string', `${code} → ${key} (${locale})`)
+    }
+  }
+  for (const key of Object.values(core.REASON_KEY)) {
+    for (const locale of ['zh', 'en']) {
+      assert.equal(typeof core.I18N[locale][key], 'string', `${key} (${locale})`)
+    }
+  }
+  // `errorApiBenched` is produced by failureDetail's all-benched branch rather
+  // than through either map, so it is named here.
+  const reachable = new Set([...Object.values(core.ERROR_KEY), ...Object.values(core.REASON_KEY), 'errorApiBenched'])
+  for (const key of Object.keys(core.I18N.en)) {
+    // `reasoningLevel` is a field label, not a failure phrase.
+    if (/^error[A-Z]/.test(key) || /^reason(?!ing)[A-Z]/.test(key)) {
+      assert.ok(reachable.has(key), `unreachable dictionary key: ${key}`)
+    }
+  }
+})
+
+test('client: a diagnostic loses its credentials before it reaches the card', () => {
+  const core = loadCore(fakeDocument())
+  const raw = 'fetch failed: https://internal.example/v1/chat/completions 401 invalid api key sk-abc123456789'
+  const safe = core.redactDiagnostic(raw)
+  assert.equal(safe.includes('sk-abc123456789'), false, safe)
+  assert.ok(safe.includes('401'), 'the actionable part survives')
+
+  const bearer = core.redactDiagnostic('Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def')
+  assert.equal(bearer.includes('eyJhbGciOiJIUzI1NiJ9'), false, bearer)
+  assert.ok(bearer.includes('Bearer ***'), bearer)
+
+  const configured = core.redactDiagnostic('provider rejected: api_key="AKIAIOSFODNN7EXAMPLE"')
+  assert.equal(configured.includes('AKIAIOSFODNN7EXAMPLE'), false, configured)
+
+  // Nothing to show, or nothing that survives: no second line at all.
+  assert.equal(core.redactDiagnostic('   '), null)
+  assert.equal(core.redactDiagnostic(undefined), null)
+  assert.equal(core.redactDiagnostic(42), null)
+  assert.ok(core.redactDiagnostic('x'.repeat(400)).length <= 200)
+})
+
+test('client: the numeric bounds mirror the Host schema', () => {
+  const core = loadCore(fakeDocument())
+  for (const [key, bound] of Object.entries(core.CONFIG_BOUNDS)) {
+    assert.equal(bound.min, LIMITS[key].min, key + ' min')
+    assert.equal(bound.max, LIMITS[key].max, key + ' max')
+  }
+  // The Host refuses these, which is exactly why the form must too.
+  assert.throws(() => Config({ timeoutMs: LIMITS.timeoutMs.max + 1 }))
+  assert.throws(() => Config({ maxTokens: LIMITS.maxTokens.max + 1 }))
+})
+
+test('client: an out-of-range number is named before the write, not after', () => {
+  const core = loadCore(fakeDocument())
+  const base = JSON.parse(JSON.stringify(SAMPLE_VALUE))
+  assert.deepEqual(core.outOfBounds(base), [])
+  assert.deepEqual(core.outOfBounds({ ...base, timeoutMs: LIMITS.timeoutMs.max + 1 }), ['timeoutMs'])
+  assert.deepEqual(core.outOfBounds({ ...base, maxTokens: 0, temperature: 3 }), ['maxTokens', 'temperature'])
+  // `Number('')` is 0 and a JSON clone turns NaN into null; both are refused.
+  assert.deepEqual(core.outOfBounds({ ...base, timeoutMs: 0 }), ['timeoutMs'])
+  assert.deepEqual(core.outOfBounds({ ...base, timeoutMs: null }), ['timeoutMs'])
+  assert.deepEqual(core.outOfBounds({ ...base, timeoutMs: NaN }), ['timeoutMs'])
+  // A field an older Host does not report is not a field this form can bound.
+  const older = { ...base }
+  delete older.timeoutMs
+  assert.deepEqual(core.outOfBounds(older), [])
+})
+
+test('client: the number fields declare the bounds they are checked against', () => {
+  const react = makeReact()
+  const core = loadCore(fakeDocument(), react)
+  const value = JSON.parse(JSON.stringify(SAMPLE_VALUE))
+  value.engine = 'model'
+  core.SettingsForm({ view: 'page', form: makeForm(value), t: seat(core, 'en') })
+  const numbers = react.seen.filter(el => el.props && el.props.type === 'number')
+  assert.ok(numbers.length >= 3, 'the model form renders its number fields')
+  const bounds = new Set(numbers.map(el => `${el.props.min}-${el.props.max}`))
+  assert.ok(bounds.has(`${core.CONFIG_BOUNDS.timeoutMs.min}-${core.CONFIG_BOUNDS.timeoutMs.max}`), [...bounds].join(' '))
+  assert.ok(bounds.has(`${core.CONFIG_BOUNDS.maxTokens.min}-${core.CONFIG_BOUNDS.maxTokens.max}`), [...bounds].join(' '))
+  assert.ok(bounds.has(`${core.CONFIG_BOUNDS.temperature.min}-${core.CONFIG_BOUNDS.temperature.max}`), [...bounds].join(' '))
+  for (const el of numbers) assert.equal(typeof el.props.onChange, 'function')
 })

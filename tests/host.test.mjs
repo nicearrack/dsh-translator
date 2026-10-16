@@ -8,7 +8,7 @@
 // detection, error codes, cancellation, timeout) is the frozen contract.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { apply as applyPlugin, Config, inject as pluginInject, name as pluginName } from '../src/index.js'
+import { apply as applyPlugin, Config, inject as pluginInject, name as pluginName, LIMITS } from '../src/index.js'
 import { resetProviderHealth } from '../src/free-translate.js'
 
 /** The shared cross-copy volatile write symbol (cosmokit's protocol). */
@@ -167,6 +167,19 @@ test('Config schema: every apiProvider value the client offers is accepted', () 
   for (const id of ['auto', 'tencent', 'bing', 'volcengine', 'mymemory']) {
     assert.equal(plain(Config({ apiProvider: id })).apiProvider, id)
   }
+})
+
+test('Config schema: the numeric fields carry an upper bound, not just a floor', () => {
+  // Without a ceiling a value over the 32-bit setTimeout limit overflows the
+  // harness timer and fires after ~1 ms, so every translation "times out"
+  // instantly instead of waiting.
+  assert.equal(LIMITS.timeoutMs.max, 600000)
+  assert.equal(LIMITS.maxTokens.max, 32768)
+  assert.throws(() => Config({ timeoutMs: LIMITS.timeoutMs.max + 1 }))
+  assert.throws(() => Config({ maxTokens: LIMITS.maxTokens.max + 1 }))
+  assert.throws(() => Config({ timeoutMs: 3000000000 }))
+  assert.throws(() => Config({ temperature: LIMITS.temperature.max + 0.1 }))
+  assert.doesNotThrow(() => Config({ timeoutMs: LIMITS.timeoutMs.max, maxTokens: LIMITS.maxTokens.max }))
 })
 
 test('apply registers exact authenticated /api routes through ctx.connection', () => {
@@ -671,4 +684,17 @@ test('translate: a malformed run token falls back to the legacy path', async () 
   // The Host mints the id itself on this path, so it can still be cancelled
   // the old way by a caller that never learned a token.
   assert.match(out.body.value.runId, /^legacy-\d+$/)
+})
+
+test('readConfig clamps an out-of-range timeout instead of overflowing the timer', async () => {
+  // A profile written by a schema that had no ceiling (or hand-edited) can
+  // still carry an absurd value; the loader writes it straight into the
+  // volatile reference, so readConfig is the last place it can be caught.
+  const config = Config({ engine: 'model', timeoutMs: 30000 })
+  const { routes, calls } = makeCtx(slowLlm('clamped', 60), config)
+  config.timeoutMs[VOLATILE_WRITE](3000000000)
+  const out = await hit(routes, TRANSLATE, { text: 'hello' })
+  assert.equal(out.body.ok, true, JSON.stringify(out.body))
+  assert.equal(calls.length, 1)
+  assert.equal(out.body.value.text, 'clamped')
 })

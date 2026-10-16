@@ -82,6 +82,23 @@ const API_PROVIDERS = ['auto', ...PROVIDERS]
 const METADATA_TIMEOUT_MS = 8000
 
 /**
+ * Numeric limits every layer agrees on.
+ *
+ * The schema validates them, {@link readConfig} clamps to them, and the
+ * browser form mirrors them (`CONFIG_BOUNDS` in `client/core.js`). They are
+ * exported so a test can pin the two halves together, and so the ceiling is
+ * stated once: `timeoutMs` in particular must stay under the 32-bit
+ * `setTimeout` limit the harness timer is built on, because a larger value
+ * overflows and fires after about a millisecond — turning every translation
+ * into an instant "timed out".
+ */
+export const LIMITS = {
+  timeoutMs: { min: 1000, max: 600000 },
+  maxTokens: { min: 1, max: 32768 },
+  temperature: { min: 0, max: 2 },
+}
+
+/**
  * Plugin configuration (schemastery schema, Cordis Standard Schema).
  *
  * Defaults live here: the same schema validates the `config:` block of the
@@ -102,9 +119,9 @@ export const Config = z.object({
     model: z.string().default('').volatile(),
   }).default({ provider: '', model: '' }),
   reasoningEffort: z.union([z.const('off'), z.const('low'), z.const('high'), z.const('max')]).default('low').volatile(),
-  timeoutMs: z.number().min(1000).default(30000).volatile(),
-  maxTokens: z.number().min(1).default(1024).volatile(),
-  temperature: z.number().min(0).max(2).step(0.1).default(0.3).volatile(),
+  timeoutMs: z.number().min(LIMITS.timeoutMs.min).max(LIMITS.timeoutMs.max).default(30000).volatile(),
+  maxTokens: z.number().min(LIMITS.maxTokens.min).max(LIMITS.maxTokens.max).default(1024).volatile(),
+  temperature: z.number().min(LIMITS.temperature.min).max(LIMITS.temperature.max).step(0.1).default(0.3).volatile(),
 })
 
 /** Current value behind a volatile config reference, or the plain value itself. */
@@ -142,9 +159,12 @@ function readConfig(config) {
       model: String(plain(customModel.model) ?? ''),
     },
     reasoningEffort: REASONING_EFFORTS.includes(plain(root.reasoningEffort)) ? plain(root.reasoningEffort) : 'low',
-    timeoutMs: Math.floor(numberIn(plain(root.timeoutMs), 1000, Number.MAX_SAFE_INTEGER, 30000)),
-    maxTokens: Math.floor(numberIn(plain(root.maxTokens), 1, Number.MAX_SAFE_INTEGER, 1024)),
-    temperature: numberIn(plain(root.temperature), 0, 2, 0.3),
+    // Clamped even though the schema already bounds them: a value that reaches
+    // `ctx.timeout` out of range does not merely misbehave, it overflows the
+    // timer and aborts the translation immediately.
+    timeoutMs: Math.floor(numberIn(plain(root.timeoutMs), LIMITS.timeoutMs.min, LIMITS.timeoutMs.max, 30000)),
+    maxTokens: Math.floor(numberIn(plain(root.maxTokens), LIMITS.maxTokens.min, LIMITS.maxTokens.max, 1024)),
+    temperature: numberIn(plain(root.temperature), LIMITS.temperature.min, LIMITS.temperature.max, 0.3),
   }
 }
 

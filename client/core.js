@@ -54,6 +54,7 @@ const I18N = {
     reasoningLevel: '推理等级',
     timeout: '超时（毫秒）', maxTokens: '最大输出 token', temperature: '温度',
     save: '保存', saving: '保存中…', discard: '放弃修改', saved: '已保存', saveFailed: '保存失败', overridden: '已覆盖', resetDefault: '恢复默认',
+    invalidFields: '数值超出允许范围',
     readOnly: '当前连接不接受写入',
     errorEmpty: '没有可翻译的文本',
     errorNoProvider: '未配置可用模型（无 LLM provider）',
@@ -63,7 +64,6 @@ const I18N = {
     errorModelFailed: '模型调用失败',
     errorApiFailed: '免费翻译接口暂时不可用，请稍后重试，或把引擎切换为「大模型」',
     errorFailed: '翻译失败',
-    errorRequestFailed: '翻译请求失败',
     errorApiBenched: '所有翻译服务都在冷却中（上次失败后暂不重试）——点「重试」可立即强制再试',
     errorCancelled: '翻译已取消',
     reasonBenched: '冷却中', reasonUnsupported: '不支持该语言', reasonTooLong: '文本过长',
@@ -83,6 +83,7 @@ const I18N = {
     reasoningLevel: 'Reasoning effort',
     timeout: 'Timeout (ms)', maxTokens: 'Max tokens', temperature: 'Temperature',
     save: 'Save', saving: 'Saving…', discard: 'Discard changes', saved: 'Saved', saveFailed: 'Save failed', overridden: 'Overridden', resetDefault: 'Reset to default',
+    invalidFields: 'Value out of range',
     readOnly: 'This connection does not accept writes',
     errorEmpty: 'Nothing to translate',
     errorNoProvider: 'No configured model (no LLM provider)',
@@ -92,7 +93,6 @@ const I18N = {
     errorModelFailed: 'Model call failed',
     errorApiFailed: 'The free translation endpoints are unavailable — try again later, or switch the engine to Model',
     errorFailed: 'Translation failed',
-    errorRequestFailed: 'Translation request failed',
     errorApiBenched: 'Every translation service is cooling down after an earlier failure — press Retry to force an immediate attempt',
     errorCancelled: 'Translation cancelled',
     reasonBenched: 'cooling down', reasonUnsupported: 'target unsupported', reasonTooLong: 'text too long',
@@ -163,6 +163,25 @@ function formatTokens(n) {
 }
 function langName(code) {
   return LANG_NAMES[code] || code
+}
+
+/**
+ * Prepare a Host or provider message for the card's diagnostic line.
+ *
+ * The line is there to make a failure actionable, so the message is kept —
+ * minus anything that looks like a credential. Providers do echo keys and
+ * tokens in their rejection bodies, and that text used to reach the card
+ * unchanged. Returns null when there is nothing worth showing.
+ */
+function redactDiagnostic(message) {
+  if (typeof message !== 'string') return null
+  let text = message.trim()
+  if (!text) return null
+  text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ***')
+  text = text.replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic ***')
+  text = text.replace(/\bsk-[A-Za-z0-9_-]{6,}/g, 'sk-***')
+  text = text.replace(/(api[_-]?key|access[_-]?token|secret|password)(["']?\s*[:=]\s*["']?)[^\s"',;]{6,}/gi, '$1$2***')
+  return text.length > 200 ? text.slice(0, 197) + '…' : text
 }
 
 const TRANSLATOR_CSS = `
@@ -969,11 +988,17 @@ function TranslatorRoot(props) {
     }
   }, [card])
 
-  function errorText(errCode, fallbackMessage) {
+  /**
+   * The card's primary error line, always from the dictionary.
+   *
+   * The raw message is deliberately not a fallback: an unmapped code would
+   * print the Host's internal English (and, for a provider rejection, whatever
+   * that provider chose to echo back). It belongs on the diagnostic line,
+   * redacted by {@link redactDiagnostic}.
+   */
+  function errorText(errCode) {
     const key = errCode && ERROR_KEY[errCode]
-    const text = key ? t(key) : undefined
-    if (text) return text
-    return fallbackMessage || t('errorFailed')
+    return key ? t(key) : t('errorFailed')
   }
 
   function translateText(text, opts) {
@@ -1002,10 +1027,15 @@ function TranslatorRoot(props) {
       }
     }).catch((err) => {
       if (unmounted || id !== requestSeq) return
-      // Cancellation is terminal, not invisible: `cancelled` has its own
-      // dictionary entry, so the card says so and offers Retry instead of
-      // spinning on "translating…" forever.
-      setCard(prev => prev ? { ...prev, status: 'error', error: errorText(err && err.code, (err && err.message) || t('errorRequestFailed')), errorDetail: failureDetail(t, err && err.detail) } : prev)
+      // The primary line is localized; the secondary line carries the
+      // structured per-provider record when there is one, and otherwise the
+      // redacted message, so a failure stays diagnosable without leaking.
+      setCard(prev => prev ? {
+        ...prev,
+        status: 'error',
+        error: errorText(err && err.code),
+        errorDetail: failureDetail(t, err && err.detail) || redactDiagnostic(err && err.message),
+      } : prev)
     })
   }
 
@@ -1131,6 +1161,36 @@ const CONFIG_PATHS = [
   ['maxTokens'],
   ['temperature'],
 ]
+
+/**
+ * The numeric bounds the Host schema declares (`LIMITS` in the Host half).
+ *
+ * A copy rather than an import: the two halves ship as separate bundles. A
+ * test pins this list to the Host's, and the form refuses a draft outside it
+ * before writing, so the user gets a field-level reason instead of a generic
+ * "save failed" from the schema on the other side.
+ */
+const CONFIG_BOUNDS = {
+  timeoutMs: { min: 1000, max: 600000 },
+  maxTokens: { min: 1, max: 32768 },
+  temperature: { min: 0, max: 2 },
+}
+
+/**
+ * The numeric fields whose drafted value the Host would refuse.
+ *
+ * A field an older Host does not report at all is skipped rather than
+ * reported: that Host has no such column to be out of range for.
+ */
+function outOfBounds(draft) {
+  const invalid = []
+  for (const [key, bound] of Object.entries(CONFIG_BOUNDS)) {
+    if (!hasPath(draft, [key])) continue
+    const value = atPath(draft, [key])
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < bound.min || value > bound.max) invalid.push(key)
+  }
+  return invalid
+}
 
 function atPath(root, path) {
   let node = root
@@ -1315,6 +1375,14 @@ function SettingsForm(props) {
   }
 
   function save() {
+    // Refuse an out-of-range number here rather than letting the Host's schema
+    // reject the whole write: the same failure, but named.
+    const invalid = outOfBounds(draft)
+    if (invalid.length > 0) {
+      setStatus(t('invalidFields') + ': ' + invalid.join(', '))
+      setTimeout(() => setStatus(''), 2500)
+      return
+    }
     const ops = settingsOps(draft, value, base, state.user)
     if (ops.length === 0) return
     setSaving(true); setStatus('')
@@ -1354,7 +1422,15 @@ function SettingsForm(props) {
   )
   const numberInput = (path, extra) => react.createElement('input', {
     type: 'number', value: atPath(draft, path), disabled, ...extra,
-    onChange: (e) => setPath(path, Number(e.target.value)),
+    onChange: (e) => {
+      // An empty box is `Number('')` → 0 and a partial entry can produce NaN
+      // (which a JSON clone turns into null). Neither may replace the value the
+      // user had: an emptied field simply keeps its last valid number.
+      if (e.target.value === '') return
+      const next = Number(e.target.value)
+      if (!Number.isFinite(next)) return
+      setPath(path, next)
+    },
   })
   const row = (key, ...children) => react.createElement('div', { key, 'data-dsh-translator-settings-row': '' }, ...children)
 
@@ -1386,7 +1462,7 @@ function SettingsForm(props) {
           options: API_PROVIDER_IDS.map(id => ({ value: id, label: providerName(t, id) })),
         })),
       row('api-row',
-        field(t('timeout'), ['timeoutMs'], numberInput(['timeoutMs'], { min: 1000 }))),
+        field(t('timeout'), ['timeoutMs'], numberInput(['timeoutMs'], { min: CONFIG_BOUNDS.timeoutMs.min, max: CONFIG_BOUNDS.timeoutMs.max }))),
     ]
     : [
       languageField,
@@ -1405,10 +1481,10 @@ function SettingsForm(props) {
       row('model-row',
         field(t('reasoningLevel'), ['reasoningEffort'],
           react.createElement(ConfigSelect, { value: draft.reasoningEffort, disabled, onChange: (v) => setPath(['reasoningEffort'], v), options: [{ value: 'off', label: 'off' }, { value: 'low', label: 'low' }, { value: 'high', label: 'high' }, { value: 'max', label: 'max' }] })),
-        field(t('maxTokens'), ['maxTokens'], numberInput(['maxTokens'], { min: 1 }))),
+        field(t('maxTokens'), ['maxTokens'], numberInput(['maxTokens'], { min: CONFIG_BOUNDS.maxTokens.min, max: CONFIG_BOUNDS.maxTokens.max }))),
       row('advanced-row',
-        field(t('timeout'), ['timeoutMs'], numberInput(['timeoutMs'], { min: 1000 })),
-        field(t('temperature'), ['temperature'], numberInput(['temperature'], { step: 0.1, min: 0, max: 2 }))),
+        field(t('timeout'), ['timeoutMs'], numberInput(['timeoutMs'], { min: CONFIG_BOUNDS.timeoutMs.min, max: CONFIG_BOUNDS.timeoutMs.max })),
+        field(t('temperature'), ['temperature'], numberInput(['temperature'], { step: 0.1, min: CONFIG_BOUNDS.temperature.min, max: CONFIG_BOUNDS.temperature.max }))),
     ]
 
   // The engine select exists only when the Host has the field to store it in;
