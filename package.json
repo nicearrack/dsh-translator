@@ -28,7 +28,7 @@
     "test:host": "node scripts/host-sim.mjs",
     "test:smoke": "node tests/client.smoke.mjs",
     "screenshots": "node scripts/regenerate-screenshots.js",
-    "check": "node --check src/index.js && node --check src/free-translate.js && node --check tests/client.smoke.mjs && node --check scripts/regenerate-screenshots.js && node -e \"const fs=require('fs');new Function(fs.readFileSync('client/core.js','utf8'));console.log('syntax OK')\" && node scripts/verify-build.js"
+    "check": "node --check src/index.js && node --check src/free-translate.js && node --check tests/client.smoke.mjs && node --check scripts/regenerate-screenshots.js && node -e \"const fs=require('fs');new Function(fs.readFileSync('client/core.js','utf8'));console.log('syntax OK')\" && node scripts/verify-build.js && node --test \"tests/*.test.mjs\""
   },
   "keywords": [
     "dsh",
