@@ -34,17 +34,19 @@ Select text → click the floating **translate** button → the translation card
 - Select text anywhere; the button follows the selection and adapts to light/dark
 - Direction is automatic: text in your **primary language** becomes English, anything else becomes your primary language. Primary language: 简体中文 / 繁體中文 / 日本語 / 한국어 / Русский
 - Settings sit on the plugin's own page. Picking the **Free API** engine shows just the primary language, the service and the timeout; picking **Model** swaps in the model controls. Changes apply to the next translation, with no restart
-- The card's footer names what answered — the endpoint for Free API, the model for Model
+- The card's footer names what answered — the endpoint for Free API, the model for Model — and marks a reused answer
 - Copy, drag and pin; one card at a time
+- Asking for the same passage again is answered from a short-lived cache, so it costs one request, not two. **Retry** deliberately ignores the cache and asks again
+- A translation that came back unchanged is labelled as untranslated instead of being passed off as a translation
 
 ## The free API engine
 
-Public endpoints run by Tencent, Microsoft, Volcengine and MyMemory. None of them needs registration, an API key or a token. Requests go out from the DSH host process rather than the browser, so there is no CORS negotiation and no cookie is sent. Automatic mode walks the chain and benches a failing provider for five minutes.
+Public endpoints run by Tencent, Microsoft, Volcengine and MyMemory. None of them needs registration, an API key or a token. Requests go out from the DSH host process rather than the browser, so there is no CORS negotiation and no cookie is sent. Automatic mode walks the chain and benches a failing provider with a backoff that starts at 30 seconds and caps at five minutes; any one page may make 60 requests a minute, after which the card asks you to wait a moment.
 
 Two things worth knowing:
 
 - These are **undocumented web endpoints, not official APIs**. They carry no SLA and can change without notice — which is why the chain exists. If every one of them is down, the card says so and points at the **Model** engine.
-- **Your selected text leaves the machine** and goes to whichever provider answers. If that is not acceptable, use the **Model** engine.
+- **Your selected text leaves the machine** and goes to whichever provider answers. The first free-engine translation a browser performs says so in the card, once; after that it is not shown again. If that is not acceptable, use the **Model** engine.
 
 ## Screenshots
 
