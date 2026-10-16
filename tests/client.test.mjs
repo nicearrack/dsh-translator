@@ -19,7 +19,7 @@ import { Config, LIMITS } from '../src/index.js'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const source = readFileSync(join(root, 'client/core.js'), 'utf8')
 
-const EXPORTS = '{ apply, inject, settingsOps, PACKAGE_NAME, SETTINGS_NS, TranslatorSettings, SettingsForm, SettingsSummary, TranslatorRoot, I18N, ERROR_KEY, REASON_KEY, CONFIG_PATHS, CONFIG_BOUNDS, API_PROVIDER_IDS, failureDetail, cancelPayload, normalizeAbort, redactDiagnostic, outOfBounds, runToken, CLIENT_ID }'
+const EXPORTS = '{ apply, inject, settingsOps, PACKAGE_NAME, SETTINGS_NS, TranslatorSettings, SettingsForm, SettingsSummary, TranslatorRoot, I18N, ERROR_KEY, REASON_KEY, CONFIG_PATHS, CONFIG_BOUNDS, API_PROVIDER_IDS, failureDetail, cancelPayload, normalizeAbort, redactDiagnostic, outOfBounds, runToken, CLIENT_ID, needsPrivacyNotice, privacyAcknowledged, acknowledgePrivacy, PRIVACY_KEY }'
 
 /** The section the Host resolves for this entry: schema defaults with no override. */
 const SAMPLE_VALUE = {
@@ -97,11 +97,26 @@ function fakeDocument() {
   }
 }
 
+/** A `localStorage` stand-in, so the privacy acknowledgement is observable. */
+function fakeStorage() {
+  const entries = new Map()
+  return {
+    getItem: key => (entries.has(key) ? entries.get(key) : null),
+    setItem: (key, value) => { entries.set(key, String(value)) },
+    removeItem: key => { entries.delete(key) },
+  }
+}
+
 /** Evaluate the bundle core with the stubs and hand back the named internals. */
-function loadCore(documentStub, react = makeReact()) {
+function loadCore(documentStub, react = makeReact(), storage = fakeStorage()) {
   // eslint-disable-next-line no-new-func -- the bundle core is a browser script body, not a module.
-  const factory = new Function('require', 'document', 'window', `${source}\n;return ${EXPORTS}`)
-  return factory(spec => spec === 'react' ? react : (() => { throw new Error('unexpected require: ' + spec) })(), documentStub, {})
+  const factory = new Function('require', 'document', 'window', 'localStorage', `${source}\n;return ${EXPORTS}`)
+  return factory(
+    spec => spec === 'react' ? react : (() => { throw new Error('unexpected require: ' + spec) })(),
+    documentStub,
+    {},
+    storage,
+  )
 }
 
 test('client: injects slots + locale + configForms and contributes both seats', () => {
@@ -591,7 +606,44 @@ test('client: the untranslated marker has a label in both dictionaries', () => {
   for (const locale of ['zh', 'en']) {
     assert.equal(typeof core.I18N[locale].untranslated, 'string', locale)
     assert.equal(typeof core.I18N[locale].cached, 'string', locale)
+    assert.equal(typeof core.I18N[locale].privacyNotice, 'string', locale)
+    assert.equal(typeof core.I18N[locale].privacyDismiss, 'string', locale)
   }
+})
+
+test('client: the free engine is disclosed once, and only once', () => {
+  // The default engine sends the selection to a third party. The reader hears
+  // about it on the first answer that proves it, dismisses it, and is not
+  // nagged again.
+  const storage = fakeStorage()
+  const core = loadCore(fakeDocument(), makeReact(), storage)
+  assert.equal(core.privacyAcknowledged(), false)
+  assert.equal(core.needsPrivacyNotice({ result: { engine: 'api' } }, core.privacyAcknowledged()), true)
+
+  core.acknowledgePrivacy()
+  assert.equal(storage.getItem(core.PRIVACY_KEY), '1')
+  assert.equal(core.privacyAcknowledged(), true)
+  assert.equal(core.needsPrivacyNotice({ result: { engine: 'api' } }, core.privacyAcknowledged()), false)
+})
+
+test('client: the model engine needs no privacy notice', () => {
+  // It is the whole point of the other engine: the text never leaves the
+  // configured model pipeline, so there is nothing to disclose.
+  const core = loadCore(fakeDocument())
+  assert.equal(core.needsPrivacyNotice({ result: { engine: 'model' } }, false), false)
+  assert.equal(core.needsPrivacyNotice({ status: 'loading' }, false), false)
+  assert.equal(core.needsPrivacyNotice(null, false), false)
+})
+
+test('client: a runtime that refuses localStorage is treated as acknowledged', () => {
+  // Better to stay silent than to show the notice on every single answer.
+  const hostile = {
+    getItem() { throw new Error('denied') },
+    setItem() { throw new Error('denied') },
+  }
+  const core = loadCore(fakeDocument(), makeReact(), hostile)
+  assert.equal(core.privacyAcknowledged(), true)
+  assert.doesNotThrow(() => core.acknowledgePrivacy())
 })
 
 test('client: the numeric bounds mirror the Host schema', () => {
