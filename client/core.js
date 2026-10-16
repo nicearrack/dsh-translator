@@ -42,6 +42,7 @@ let react = require('react')
 const I18N = {
   zh: {
     tooltip: '划词翻译', translating: '翻译中…', truncated: '（译文可能被截断）',
+    untranslated: '未翻译（原文返回）',
     retry: '重试', pin: '固定', unpin: '取消固定', close: '关闭',
     copied: '已复制', copiedSource: '已复制原文',
     engine: '翻译引擎', engineApi: '免费 API（推荐）', engineModel: '大模型',
@@ -71,6 +72,7 @@ const I18N = {
   },
   en: {
     tooltip: 'Word-selection translation', translating: 'Translating…', truncated: '(may be truncated)',
+    untranslated: 'not translated (source returned)',
     retry: 'Retry', pin: 'Pin', unpin: 'Unpin', close: 'Close',
     copied: 'Copied', copiedSource: 'Copied source',
     engine: 'Engine', engineApi: 'Free API (recommended)', engineModel: 'Model',
@@ -1021,7 +1023,7 @@ function TranslatorRoot(props) {
       if (unmounted || id !== requestSeq) return
       const v = value && typeof value === 'object' ? value : {}
       if (typeof v.text === 'string') {
-        setCard(prev => prev ? { ...prev, status: 'done', result: { target: v.target, text: v.text, engine: v.engine, provider: v.provider, truncated: v.truncated === true, model: v.model, reasoningEffort: v.reasoningEffort, tokens: v.tokens } } : prev)
+        setCard(prev => prev ? { ...prev, status: 'done', result: { target: v.target, text: v.text, engine: v.engine, provider: v.provider, truncated: v.truncated === true, untranslated: v.untranslated === true, model: v.model, reasoningEffort: v.reasoningEffort, tokens: v.tokens } } : prev)
       } else {
         setCard(prev => prev ? { ...prev, status: 'error', error: errorText() } : prev)
       }
@@ -1097,6 +1099,11 @@ function TranslatorRoot(props) {
     }
     if (card.result && card.result.truncated) {
       footChildren.push(react.createElement('span', { key: 'trunc' }, t('truncated')))
+    }
+    if (card.result && card.result.untranslated) {
+      // Every provider echoed the input, so the body holds the source text —
+      // saying so is the difference between "nothing to translate" and a lie.
+      footChildren.push(react.createElement('span', { key: 'untranslated', 'data-dsh-translator-untranslated': '' }, t('untranslated')))
     }
     if (card.status === 'error') {
       footChildren.push(react.createElement('button', { key: 'retry', 'data-dsh-translator-act': '', onClick: () => translateText(card.text, { retry: true }) }, t('retry')))

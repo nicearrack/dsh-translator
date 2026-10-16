@@ -584,6 +584,15 @@ test('client: a diagnostic loses its credentials before it reaches the card', ()
   assert.ok(core.redactDiagnostic('x'.repeat(400)).length <= 200)
 })
 
+test('client: the untranslated marker has a label in both dictionaries', () => {
+  // The Host now answers an all-echo chain with the source plus this flag, so
+  // the label is part of the contract rather than decoration.
+  const core = loadCore(fakeDocument())
+  for (const locale of ['zh', 'en']) {
+    assert.equal(typeof core.I18N[locale].untranslated, 'string', locale)
+  }
+})
+
 test('client: the numeric bounds mirror the Host schema', () => {
   const core = loadCore(fakeDocument())
   for (const [key, bound] of Object.entries(core.CONFIG_BOUNDS)) {

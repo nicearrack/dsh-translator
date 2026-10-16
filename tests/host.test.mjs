@@ -424,9 +424,11 @@ test('translate: a provider that failed is benched for the following request', a
   })
 })
 
-test('translate: an echoed answer is rejected rather than shown as a translation', async () => {
+test('translate: a chain where every provider echoes returns the source, marked untranslated', async () => {
   // Measured provider behaviour: an unsupported direction still answers 200
-  // with the source text. Accepting it would show the user their own sentence.
+  // with the source text. That is not a failure — nothing is down — so the
+  // chain returns the source with `untranslated` and the card says so, instead
+  // of either claiming a translation that is not one or blaming the endpoints.
   const { routes } = makeCtx()
   const out = await withFetch((href) => {
     if (href.includes('transmart.qq.com')) {
@@ -441,9 +443,60 @@ test('translate: an echoed answer is rejected rather than shown as a translation
     return null
   }, () => hit(routes, TRANSLATE, { text: 'Hello world' }))
 
+  assert.equal(out.body.ok, true)
+  assert.equal(out.body.value.untranslated, true)
+  assert.equal(out.body.value.text, 'Hello world', 'the reader gets their own text, labelled')
+  assert.equal(out.body.value.provider, null)
+})
+
+test('translate: one echoed provider still falls through to the next', async () => {
+  const { routes } = makeCtx()
+  const out = await withFetch((href) => {
+    if (href.includes('transmart.qq.com')) {
+      return { json: { header: { ret_code: 'succ' }, auto_translation: ['Hello world'] } }
+    }
+    if (href.includes('bing.com/translator')) return { text: BING_PORTAL }
+    if (href.includes('ttranslatev3')) return { json: [{ translations: [{ text: '你好，世界' }] }] }
+    return null
+  }, () => hit(routes, TRANSLATE, { text: 'Hello world' }))
+
+  assert.equal(out.body.ok, true)
+  assert.equal(out.body.value.provider, 'bing')
+  assert.equal(out.body.value.text, '你好，世界')
+  assert.equal(out.body.value.untranslated, false)
+})
+
+test('translate: an echo mixed with a real failure is still a failure', async () => {
+  // Only an all-echo chain means "nothing to translate". One dead endpoint
+  // means the chain never got a usable answer, so it must not pass the source
+  // off as one.
+  const { routes } = makeCtx()
+  const out = await withFetch((href) => {
+    if (href.includes('transmart.qq.com')) {
+      return { json: { header: { ret_code: 'succ' }, auto_translation: ['Hello world'] } }
+    }
+    return { status: 503, text: 'down' }
+  }, () => hit(routes, TRANSLATE, { text: 'Hello world' }))
+
   assert.equal(out.body.ok, false)
   assert.equal(out.body.error.code, 'api-failed')
-  assert.match(out.body.error.message, /echoed the source text/)
+  assert.ok(out.body.error.detail.some(a => a.reason === 'echo'))
+  assert.ok(out.body.error.detail.some(a => a.reason === 'failed'))
+})
+
+test('translate: digits and emoji echoed back are not shown as a translation', async () => {
+  // These used to slip past the guard, which also required a letter.
+  const { routes } = makeCtx()
+  for (const text of ['12345', '🎉']) {
+    const result = await withFetch((href) => {
+      if (href.includes('transmart.qq.com')) {
+        return { json: { header: { ret_code: 'succ' }, auto_translation: [text] } }
+      }
+      return { status: 503, text: 'down' }
+    }, () => hit(routes, TRANSLATE, { text }))
+    assert.equal(result.body.ok, false, `${text}: an echo among failures must not become a result`)
+    assert.ok(result.body.error.detail.some(a => a.reason === 'echo'), text)
+  }
 })
 
 test('translate: every provider failing reports api-failed, never a model code', async () => {

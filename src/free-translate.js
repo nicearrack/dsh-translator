@@ -135,9 +135,15 @@ function scriptOf(text) {
  * Accepting that would show the user their own sentence as a "translation", so
  * the answer must be written in a script the target language actually uses
  * whenever it shares the source's script.
+ *
+ * Byte-identical output is always an echo, for every script: the provider did
+ * no work. That test used to also require a letter, which let digits and emoji
+ * through unchanged — `12345` was shown as a translation of `12345`. The
+ * question of what to do when *every* provider echoes is answered by the
+ * caller, which returns the source marked untranslated rather than an error.
  */
 function looksLikeEcho(text, out, target) {
-  if (out === text && /\p{L}/u.test(text)) return true
+  if (out === text) return true
   const source = scriptOf(text)
   const produced = scriptOf(out)
   if (produced === 'none') return false
@@ -362,7 +368,11 @@ const CALLS = { tencent, bing, volcengine, mymemory }
  * @param options - `provider` (`auto` or one id), `timeoutMs`, `signal`, and
  *   `force` — set by an explicit user retry to ignore every cooldown, so a
  *   chain that is merely benched is always reachable by hand.
- * @returns `{ text, provider, attempts }` — the first answer that is usable.
+ * @returns `{ text, provider, untranslated?, attempts }` — the first answer that
+ *   is usable. When every provider echoed the input, `text` is the source and
+ *   `untranslated` is `true`: the chain found no translation but has no failure
+ *   to report either, and handing the reader their own text labelled as such is
+ *   more honest than an "endpoints unavailable" card.
  * @throws FreeTranslateError with code `api-failed`, `api-timeout` or `cancelled`;
  *   its `detail` carries one `{ provider, reason, error }` record per attempt,
  *   where `reason` is `unsupported`, `too-long`, `benched`, `echo` or `failed`.
@@ -421,6 +431,14 @@ export async function translateFree(text, target, options = {}) {
       const cooldown = Math.min(COOLDOWN_BASE_MS * 2 ** (strikes - 1), COOLDOWN_MAX_MS)
       benched.set(id, { until: Date.now() + cooldown, strikes })
     }
+  }
+
+  // Every provider that answered handed the input straight back. Nothing
+  // failed — the chain simply has no translation — and a provider echoing is
+  // the one outcome an error card describes wrongly: the endpoints are fine,
+  // they just had nothing to say. Return the source, marked.
+  if (attempts.length > 0 && attempts.every(a => a.reason === 'echo')) {
+    return { text, provider: null, untranslated: true, attempts }
   }
 
   const timedOut = Date.now() >= deadline
