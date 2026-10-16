@@ -1,7 +1,7 @@
 {
   "name": "@nicearrack/dsh-translator",
-  "version": "0.4.2",
-  "description": "Youdao-style word-selection translation for the DSH web GUI. Select text anywhere, click the floating button, get a translation — by default through keyless public translation endpoints, with the harness's own LLM as the other engine. 有道风格划词翻译：DSH Web GUI 里划选文本即现悬浮翻译按钮，默认走免 Key 的公共翻译接口，也可切换为 harness 自带大模型。",
+  "version": "0.4.3",
+  "description": "Youdao-style word-selection translation for the DSH web GUI. Select text anywhere, click the floating button, get a translation \u2014 by default through keyless public translation endpoints, with the harness's own LLM as the other engine. \u6709\u9053\u98ce\u683c\u5212\u8bcd\u7ffb\u8bd1\uff1aDSH Web GUI \u91cc\u5212\u9009\u6587\u672c\u5373\u73b0\u60ac\u6d6e\u7ffb\u8bd1\u6309\u94ae\uff0c\u9ed8\u8ba4\u8d70\u514d Key \u7684\u516c\u5171\u7ffb\u8bd1\u63a5\u53e3\uff0c\u4e5f\u53ef\u5207\u6362\u4e3a harness \u81ea\u5e26\u5927\u6a21\u578b\u3002",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -42,7 +42,7 @@
     "no-api-key",
     "word-selection",
     "word-selection-translation",
-    "划词翻译"
+    "\u5212\u8bcd\u7ffb\u8bd1"
   ],
   "license": "MIT",
   "engines": {
